@@ -103,6 +103,8 @@ void dm_picture_rect(float r[4]) { for (int i = 0; i < 4; i++) r[i] = (float)ato
 __attribute__((weak)) int dm_overlay_visible(void) { return 0; }
 __attribute__((weak)) float dm_overlay_scale(void) { return 1; }
 __attribute__((weak)) void dm_overlay_knob(int stick, float *dx, float *dy) { (void)stick; *dx = *dy = 0; }
+__attribute__((weak)) int dm_overlay_zone(int i, float rect[4], char label[8]) { (void)i; (void)rect; (void)label; return 0; }   // front_android.c: the touch zones to draw
+__attribute__((weak)) int dm_overlay_touch_mode(void) { return 0; }   // front_android.c: touch zones on (settings.txt touch_mode=)
 __attribute__((weak)) int dm_overlay_stick_zone(void) { return 0; }   // front_android.c: the pause menu's Stick area (settings.txt stick_zone=)
 __attribute__((weak)) int dm_overlay_stick_at(int stick, float W, float H, float b[4]) { (void)stick; (void)W; (void)H; (void)b; return 0; }
 __attribute__((weak)) int64_t dm_overlay_pressed(int ctl, uint64_t bit) { (void)ctl; (void)bit; return 0; }
@@ -769,6 +771,7 @@ static const char *ovm_label(int it) {
     case OVM_FG_IMPORT: return "Lossless.dll";
     case OVM_AUDIO: return TR("Audio output", "音频输出");
     case OVM_ZONE: return TR("Stick area", "摇杆区域");
+    case OVM_TOUCH: return TR("Touch mode", "触控模式");
     case OVM_ROW_FPS: return TR("FPS row", "帧率行");
     case OVM_ROW_SOC: return TR("SOC row", "SoC 行");
     case OVM_ROW_BAT: return TR("BAT row", "电量行");
@@ -799,7 +802,8 @@ static const char *ovm_mode(int i) { return i ? TR("Docked", "底座") : TR("Han
 static const char *ovm_pad(int i) { return i ? TR("Label", "标签") : TR("Position", "位置"); }   // a controller's face buttons (front_android.c pad_labels)
 static const char *ovm_target(int i) { return i ? TR("No limit", "不限帧") : "60 FPS"; }
 static const char *ovm_zone(int i) { return i ? TR("Half", "半屏") : TR("Circle", "圆圈"); }   // the sticks' touch area (dm_overlay_stick_zone); "Half screen" was the widest row, and the widest row sets every label's size (ov_menu_panel)
-static const char *ovm_seg(int it, int i) { return it == OVM_MODE ? ovm_mode(i) : it == OVM_PAD ? ovm_pad(i) : it == OVM_FG_TARGET ? ovm_target(i) : ovm_zone(i); }   // a two-segment row's names
+static const char *ovm_touch(int i) { return i ? TR("Zones", "触控区") : TR("Classic", "经典"); }   // touch mode (dm_overlay_touch_mode): the circles and buttons alone, or the touch zones as well
+static const char *ovm_seg(int it, int i) { return it == OVM_MODE ? ovm_mode(i) : it == OVM_PAD ? ovm_pad(i) : it == OVM_FG_TARGET ? ovm_target(i) : it == OVM_TOUCH ? ovm_touch(i) : ovm_zone(i); }   // a two-segment row's names
 static int ov_fps_tgt_cur(void) { const char *e = getenv("DM_FPS_TARGET"); int v = e ? atoi(e) : 0; return v == 60 ? 1 : v == 30 ? 2 : 0; }   // the frame-rate limit row's live value (the menu sets the switch)
 static int ov_gpu_turbo_cur(void) { const char *e = getenv("DM_GPU_TURBO"); return e && strcmp(e, "0") != 0; }   // the GPU turbo row's live value (on for any setting but 0: auto and need turbo too)
 static int ov_val_n(int it) { return it == OVM_POS ? FPSO_POS_N : it == OVM_COLOUR ? FPSO_COLOUR_N : it == OVM_OUTLINE ? FPSO_OUTLINE_N : it == OVM_SIZE ? FPSO_SIZE_N : it == OVM_FPS_TGT ? 3 : 0; }   // the choice rows' values
@@ -823,7 +827,7 @@ static void ov_menu_panel(const ov_canvas *cv, int st, int position) {
         for (int i = 0; i < OVM_RESUME; i++) {
             float lw = cv_text_w(ovm_label(i), is); const char *btn = ovm_button(i);
             float cw = ov_val_n(i) ? ov_val_w(i, is) + 2 * sh
-                     : i == OVM_MODE || i == OVM_PAD || i == OVM_ZONE ? 2 * (fmaxf(cv_text_w(ovm_seg(i, 0), is), cv_text_w(ovm_seg(i, 1), is)) + sh)
+                     : i == OVM_MODE || i == OVM_PAD || i == OVM_ZONE || i == OVM_TOUCH ? 2 * (fmaxf(cv_text_w(ovm_seg(i, 0), is), cv_text_w(ovm_seg(i, 1), is)) + sh)
                      : btn ? cv_text_w(btn, is) + 2 * sh
                      : sw + gap + fmaxf(cv_text_w(TR("ON", "开"), is), cv_text_w(TR("OFF", "关"), is));
             if (i == OVM_FG_TARGET) cw = 2 * ov_menu_fg_choice_width(r);
@@ -886,9 +890,9 @@ static void ov_menu_panel(const ov_canvas *cv, int st, int position) {
             cv_text(target, x1 - pw + (pw - cv_text_w(nm, is)) / 2, cy, nm, is, it == OVM_COLOUR ? rgb : tc);
         } else if (btn) {   // a button
             float bw = cv_text_w(btn, is) + 2 * sh, b[4] = {x1 - bw, cy - rh * 0.30f, bw, rh * 0.60f}; cv_button(target, b, btn, 0, 0);
-        } else if (it == OVM_MODE || it == OVM_PAD || it == OVM_ZONE || it == OVM_FG_TARGET) {   // two segments, the current one filled: handheld (performance) | docked (resolution); by position | by label
+        } else if (it == OVM_MODE || it == OVM_PAD || it == OVM_ZONE || it == OVM_TOUCH || it == OVM_FG_TARGET) {   // two segments, the current one filled: handheld (performance) | docked (resolution); by position | by label
             const char *seg[2] = {ovm_seg(it, 0), ovm_seg(it, 1)};
-            int cur = it == OVM_MODE ? st >> 2 & 1 : it == OVM_PAD ? st >> 28 & 1 : it == OVM_ZONE ? dm_overlay_stick_zone() != 0 : st >> OVM_FG_UNCAPPED_BIT & 1;
+            int cur = it == OVM_MODE ? st >> 2 & 1 : it == OVM_PAD ? st >> 28 & 1 : it == OVM_ZONE ? dm_overlay_stick_zone() != 0 : it == OVM_TOUCH ? dm_overlay_touch_mode() != 0 : st >> OVM_FG_UNCAPPED_BIT & 1;
             float hh = rh * 0.46f, segw = it == OVM_FG_TARGET ? ov_menu_fg_choice_width(r) : fmaxf(cv_text_w(seg[0], is), cv_text_w(seg[1], is)) + sh, x0 = x1 - 2 * segw;
             cv_rrect(target, x0, cy - hh / 2, x1, cy + hh / 2, hh / 2, C_OFF);
             cv_rrect(target, x0 + cur * segw, cy - hh / 2, x0 + (cur + 1) * segw, cy + hh / 2, hh / 2, C_ACCENT);
@@ -1033,6 +1037,15 @@ static void ov_raster(uint8_t *px, uint32_t w, uint32_t h, uint32_t sh) {
         int ls = ts; while (ls > 1 && PF_CAP * ls > fminf(b[2], b[3])) ls--;   // smaller on a small button (-, +)
         if (c->label[0]) ov_text(px, w, h, b[0], b[1], c->label, ls);
     }
+    { float y0 = 0, bh = (float)h; ov_band((float)w, (float)h, &y0, &bh);   // the player's own touch zones (touch.tsv show=1), over a theme or not: a rounded frame and its label
+      for (int i = 0; ; i++) {
+        float f[4]; char lab[8]; if (!dm_overlay_zone(i, f, lab)) break;
+        float b[4] = {(f[0] + f[2] / 2) * w, y0 + (f[1] + f[3] / 2) * bh, f[2] * w / 2, f[3] * bh / 2};
+        ov_ctl z; memset(&z, 0, sizeof z); z.kind = OV_BUTTON; z.w = f[2] * w; z.h = f[3] * bh;   // (round when as wide as high, else a rounded box: ov_corner)
+        ov_box_ring(px, w, h, &z, b, 2.5f);
+        int ls = ts; while (ls > 1 && PF_CAP * ls > fminf(b[2], b[3]) * 2) ls--;
+        if (lab[0]) ov_text(px, w, h, b[0], b[1], lab, ls);
+      } }
     ov_canvas strip = {px, w, 0, 0, w, h + sh};
     for (int i = 0; i < SP_N; i++) {   // the sprites (the knobs are drawn only as sprites, where the finger has them)
         float x = g_ov.sp[i][0], y = g_ov.sp[i][1], r = g_ov.sp[i][2], b[4] = {x, y, r, g_ov.sp[i][3]}; if (!r) continue;
@@ -1298,6 +1311,7 @@ static void ov_render(VkCommandBuffer cb, int mode, int menu, int fps) {
         if (g > 0) ov_sprite(cb, i, b[0], b[1], b[2], g);
     }
     if (tbound) vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_ov.layout, 0, 1, &g_ov.set, 0, NULL);   // the rest is the procedural texture's
+    if (th && (menu < 0 || edit) && mode == 1) { float zr[4]; char zl[8]; if (dm_overlay_zone(0, zr, zl)) ov_rect(cb, 0, 0, W, H, 0, 0, (float)g_ov.w, (float)g_ov.h, fminf(1, op / 0.6f)); }   // (with a theme the static layer holds the player's touch zones alone: the frames of show=1 zones)
     if (edit) {   // every control's box faintly, the chosen one in the accent colour; the toolbar; the prompt over a darker frame
         int sel = (menu >> 8 & 255) - 1; float t = fmaxf(2, H * 0.003f);
         for (int i = 0; i < OV_N; i++) { float b[4]; ov_box(&OV_CTLS[i], W, H, b);
@@ -1390,7 +1404,7 @@ static int overlay_ready(VkCommandBuffer cb, uint32_t k, int menu) {   // k: thi
     }
     ov_theme_upload(cb, k, lay);
     int fo = dm_fps_opts();   // (read once: a menu press between the reads below would leave the atlas at the old size under the new key)
-    if (g_ov.w != w || g_ov.h != h || g_ov.lay != lay || g_ov.fk != ov_fps_key(fo) || (g_tt[lay].ready != 1 && g_ov.cver != dm_overlay_custom_ver())) {   // (re)rasterize for this window size and layout
+    if (g_ov.w != w || g_ov.h != h || g_ov.lay != lay || g_ov.fk != ov_fps_key(fo) || ((g_tt[lay].ready != 1 || dm_overlay_touch_mode()) && g_ov.cver != dm_overlay_custom_ver())) {   // (re)rasterize for this window size and layout
         g_ov.cver = dm_overlay_custom_ver();   // (and, without a theme, the player's own layout: the outlines are in the static layer)
         vkDeviceWaitIdle(V.dev);
         if (g_ov.view) { vkDestroyImageView(V.dev, g_ov.view, NULL); vkDestroyImage(V.dev, g_ov.img, NULL); vkFreeMemory(V.dev, g_ov.mem, NULL); vkDestroyBuffer(V.dev, g_ov.up, NULL); vkFreeMemory(V.dev, g_ov.upm, NULL); if (g_ov.px && g_ov.px != g_ov.map) free(g_ov.px); g_ov.px = NULL; g_ov.map = NULL; }

@@ -55,6 +55,14 @@ Two upstreams are vendored here, and both were MIT licensed:
   states "MIT, as nxnative". That repository ships no license file, so the MIT
   text is quoted for it here too.
 
+## Code ported from the Eden Android fork
+
+`nxnative/dm/android/ov_input.h`, `ov_swipe.h` and `ov_touch.h` follow the touch workspace of
+[PluvIIter/eden-android-touch](https://github.com/PluvIIter/eden-android-touch) (Copyright 2026
+Eden Emulator Project, GPL-3.0-or-later): `InputAggregator` (source aggregation), `SwipeMotion` (the
+time-domain camera swipe) and the gesture and double-tap rules of `TouchRuntime`, rewritten in C. It
+is under the same license as this repository.
+
 Both are relicensed here as GPL-3.0-or-later under the sublicense clause of the
 MIT license they carried ("to use, copy, modify, merge, publish, distribute,
 sublicense, and/or sell copies"), with their copyright notices kept. The MIT

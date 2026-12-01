@@ -100,11 +100,11 @@ int main(void) {
     assert(OVM_TABS == 5);
     assert(ov_menu_item(1, 1) == OVM_FPS && ov_menu_item(1, 2) == OVM_MODE && ov_menu_item(1, 3) == OVM_FPS_TGT && ov_menu_item(1, 4) == OVM_OC && ov_menu_item(1, 6) == OVM_IMPORT);
     assert(ov_menu_item(2, 1) == OVM_SR && ov_menu_item(2, 2) == OVM_STRETCH && ov_menu_item(2, 3) == OVM_SHARP && ov_menu_item(2, 4) == OVM_FRAMEGEN && ov_menu_item(2, 5) == OVM_FG_TARGET);
-    assert(ov_menu_item(0, 3) == OVM_EDIT && ov_menu_item(0, 4) == OVM_ZONE && ov_menu_item(0, 5) == OVM_RUMBLE);
+    assert(ov_menu_item(0, 3) == OVM_EDIT && ov_menu_item(0, 4) == OVM_ZONE && ov_menu_item(0, 5) == OVM_TOUCH && ov_menu_item(0, 6) == OVM_RUMBLE);   // (Touch mode, the touch zones' switch, sits after the Stick area)
     audio_available = 0;
-    assert(ov_menu_item(0, 7) == -1);
+    assert(ov_menu_item(0, 8) == -1);
     audio_available = 1;
-    assert(ov_menu_item(0, 7) == OVM_AUDIO && ov_menu_item(0, 6) == OVM_PAD);
+    assert(ov_menu_item(0, 8) == OVM_AUDIO && ov_menu_item(0, 7) == OVM_PAD);
     assert(ov_menu_item(2, OVM_ROWS - 2) == -1);
     import_available = 1;
     assert(ov_menu_item(2, 6) == OVM_FG_IMPORT);
