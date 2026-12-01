@@ -41,6 +41,7 @@ class OverlayVisibility(unittest.TestCase):
 #include <unistd.h>
 #include "front.h"
 #include "overlay_layout.h"
+#include "ov_eden.h"
 #include "ov_touch.h"
 #include "pad_slots.h"
 #include "stick_axis.h"
@@ -148,7 +149,7 @@ static _Atomic int g_set_rumble, g_set_fps, g_set_sr, g_set_labels, g_fps_ver, g
 static _Atomic int g_set_fps_tgt, g_set_gpu_turbo;   // front_android.c: the menu's frame-rate limit (0/60/30) and GPU turbo
 static _Atomic int g_set_stretch;   // front_android.c: the Fill screen switch (DM_VK_STRETCH / settings.txt stretch=)
 static _Atomic int g_set_touch, g_tz_cancel, g_cust_ver, g_set_opacity = 60;   // front_android.c: Touch mode, the zones' cancel request, the layout version, the gamepad's opacity
-static char g_tz_pname[OVT_NAME], g_root[512];
+static char g_tz_pname[OVT_NAME], g_ev_tid[OVE_ID], g_root[512];
 static int g_dpi = 420;
 static void tz_load(void); static void tz_apply(void); static void tz_apply_locked(void);
 static int ctl_named(const char *n) { for (int i = 0; i < OV_N; i++) if (!strcmp(OV_LAYOUTS[0][i].name, n)) return i; return -1; }
@@ -393,10 +394,11 @@ static void no_menu_button(void) {
 }
 // Touch mode (ov_touch.h through front_android.c's glue): the right half turns the camera by swiping, the left half is a floating stick whose double tap holds L3, a remapped
 // button sends its combination, the profile hides a control, and what a zone holds ends with its finger. One finger at a time (the harness's events carry one pointer)
+static const char *g_test_dir;   // a folder the test made (the harness is run with it as its second argument: MinGW has no mkdtemp)
 static void touch_mode(void) {
     layout = 1; width = 2400; height = 1080; window = 1;
     atomic_store(&g_set_overlay, 1); atomic_store(&g_overlay, 1); atomic_store(&g_pads, 0); atomic_store(&g_edit, 0); atomic_store(&g_menu, 0);
-    char dir[] = "/tmp/nx2a_touchXXXXXX"; assert(mkdtemp(dir));
+    const char *dir = g_test_dir;
     snprintf(g_root, sizeof g_root, "%s", dir); char path[600]; snprintf(path, sizeof path, "%s/touch.tsv", dir);
     FILE *f = fopen(path, "w"); assert(f);
     fputs("swipe cam sens=1 dead=0.15 max=2 turn=24 stop=40\n"
@@ -462,7 +464,68 @@ static void touch_mode(void) {
     // a file with no usable row at all: the built-in mobile profile stands in
     f = fopen(path, "w"); fputs("profile\n", f); fclose(f);
     tz_load(); assert(g_tz_loaded && g_tzf.n == 1 && !strcmp(g_tzf.p[0].name, "mobile") && g_tzf.p[0].nz == 2);
-    remove(path); rmdir(dir);
+    remove(path);
+}
+// An Eden layout (touch_layout.json) in Touch mode: the layout's controls take the touches, the classic gamepad is hidden, a template button switches the whole layout
+static char *dq2(const char *s) { char *o = strdup(s); for (char *p = o; *p; p++) if (*p == '\'') *p = '"'; return o; }
+static void touch_layout(void) {
+    layout = 1; width = 2400; height = 1080; window = 1;
+    atomic_store(&g_set_overlay, 1); atomic_store(&g_overlay, 1); atomic_store(&g_pads, 0); atomic_store(&g_edit, 0); atomic_store(&g_menu, 0);
+    const char *dir = g_test_dir; snprintf(g_root, sizeof g_root, "%s", dir); char path[600]; snprintf(path, sizeof path, "%s/touch_layout.json", dir);
+    const char *json =
+    "{'format':'eden-touch-bundle','version':1,'presets':[{'id':'p','name':'cam','stopTimeoutMs':40}],"
+    "'appearancePresets':[{'id':'ap','name':'look','groups':[{},{'color':-65536,'overlayOpacity':1.0}]}],'templates':["
+    "{'id':'t1','name':'one','baseScreenId':'s','screens':[{'id':'s','name':'s','width':2400,'height':1080,'placements':{}}],'controls':["
+      "{'id':'a','name':'A','type':'BUTTON','bounds':{'x':100,'y':100,'width':200,'height':200},'opacity':1,'text':'Go','binding':{'buttons':[0],'turbo':false,'frequencyHz':8}},"
+      "{'id':'g','name':'keys','type':'BUTTON_GROUP','bounds':{'x':100,'y':400,'width':300,'height':300},'opacity':1,'groupStyle':'FACE'},"
+      "{'id':'c','name':'cam','type':'SWIPE','bounds':{'x':1200,'y':0,'width':1200,'height':500},'swipePresetId':'p','stickTarget':'RIGHT'},"
+      "{'id':'m','name':'move','type':'STICK','bounds':{'x':0,'y':700,'width':1000,'height':380},'triggerOnly':true,'stickTarget':'LEFT','stickDiameter':100,'stickDeadzone':0.0},"
+      "{'id':'sw','name':'next','type':'BUTTON','bounds':{'x':500,'y':100,'width':200,'height':120},'opacity':1,'shape':'RECTANGLE','buttonAction':'SWITCH_TEMPLATE','targetTemplateId':'t2','binding':{'buttons':[]}},"
+      "{'id':'ap','name':'look','type':'BUTTON','bounds':{'x':800,'y':100,'width':200,'height':120},'opacity':1,'shape':'RECTANGLE','buttonAction':'APPEARANCE','appearancePresetId':'ap','binding':{'buttons':[]}}]},"
+    "{'id':'t2','name':'two','baseScreenId':'s','screens':[{'id':'s','name':'s','width':2400,'height':1080,'placements':{}}],'controls':["
+      "{'id':'b','name':'B','type':'BUTTON','bounds':{'x':100,'y':100,'width':200,'height':200},'opacity':1,'binding':{'buttons':[1]}}]}]}";
+    char *t = dq2(json); FILE *f = fopen(path, "w"); assert(f); fputs(t, f); fclose(f); free(t);
+    int minus = ctl_named("minus"), abtn = ctl_named("a"); assert(minus >= 0 && abtn >= 0);
+    atomic_store(&g_set_touch, 0); g_ev_tid[0] = 0; tz_load(); assert(g_ev_lib && g_ev_lib->nt == 2 && !ev_on());   // the file reads; Touch mode is still off
+    dm_ov_items it; assert(dm_overlay_items(&it, 2400, 1080) == 0);
+    menu_do(OVM_TOUCH); assert(ev_on() && !strcmp(g_ev_tid, "t1") && dm_overlay_hidden(layout, minus) && dm_overlay_hidden(layout, abtn));   // the classic controls are hidden
+    for (int i = 0; i < OV_N; i++) if (OV_CTLS[i].kind == OV_MENU) assert(!dm_overlay_hidden(layout, i));   // and the menu button stays
+    assert(dm_overlay_items(&it, 2400, 1080) == 5 && it.dp > 0);
+    g_now_ns = 1000 * 1000000LL; touches = 99; touch_buttons = 0;
+    AInputEvent e = {.source = AINPUT_SOURCE_TOUCHSCREEN, .type = AINPUT_EVENT_TYPE_MOTION, .action = AMOTION_EVENT_ACTION_DOWN, .x = 200, .y = 200};
+    assert(handle_event(&e) == 1 && touch_buttons == DM_BTN_A && touches == 0);   // the layout's button, and the game's touch screen never sees the finger
+    assert(dm_overlay_items(&it, 2400, 1080) == 5); int lit = 0; for (int i = 0; i < it.n; i++) if (it.it[i].kind == OVK_BUTTON && (it.it[i].pressed & 0x80)) lit++; assert(lit == 1);
+    e.action = AMOTION_EVENT_ACTION_UP; assert(handle_event(&e) == 1 && touch_buttons == 0);
+    e.action = AMOTION_EVENT_ACTION_DOWN; e.x = 250; e.y = 450; assert(handle_event(&e) == 1 && touch_buttons == DM_BTN_X);   // the top key of the group (X)
+    e.action = AMOTION_EVENT_ACTION_UP; assert(handle_event(&e) == 1 && touch_buttons == 0);
+    float b[4]; ov_box(&OV_CTLS[abtn], width, height, b);   // where the classic A button was: nobody's now, so it is the game's
+    e.x = 2000; e.y = 900; e.action = AMOTION_EVENT_ACTION_DOWN; touches = 0; assert(handle_event(&e) == 1 && touches == 1 && touch_buttons == 0);
+    e.action = AMOTION_EVENT_ACTION_UP; assert(handle_event(&e) == 1);
+    // the camera: a swipe on the right turns the right stick, and it ends with the finger
+    e.x = 1500; e.y = 200; e.action = AMOTION_EVENT_ACTION_DOWN; touches = 99; assert(handle_event(&e) == 1 && touches == 0);
+    e.action = AMOTION_EVENT_ACTION_MOVE; for (int i = 1; i <= 25; i++) { g_now_ns += 8 * 1000000LL; e.x += 4; assert(handle_event(&e) == 1); tz_tick(); }
+    assert(touch_sticks[2] > DM_STICK_MAX / 8 && touch_sticks[0] == 0);
+    e.action = AMOTION_EVENT_ACTION_UP; g_now_ns += 8 * 1000000LL; assert(handle_event(&e) == 1); assert(touch_sticks[2] == 0);
+    // the invisible stick: a thumb on the left bottom steers the left stick
+    e.x = 400; e.y = 900; e.action = AMOTION_EVENT_ACTION_DOWN; assert(handle_event(&e) == 1);
+    e.action = AMOTION_EVENT_ACTION_MOVE; e.x += 120; assert(handle_event(&e) == 1 && touch_sticks[0] > DM_STICK_MAX / 2);
+    e.action = AMOTION_EVENT_ACTION_UP; assert(handle_event(&e) == 1 && touch_sticks[0] == 0);
+    // the appearance button recolours (the drawing is made again), and the template button switches the layout
+    int ver = atomic_load(&g_cust_ver); e.x = 900; e.y = 160; e.action = AMOTION_EVENT_ACTION_DOWN; assert(handle_event(&e) == 1);
+    e.action = AMOTION_EVENT_ACTION_UP; assert(handle_event(&e) == 1 && atomic_load(&g_cust_ver) != ver);
+    assert(dm_overlay_items(&it, 2400, 1080) == 5 && it.it[0].has_color && it.it[0].rgb[0] == 255 && it.it[0].rgb[1] == 0);
+    e.x = 600; e.y = 160; e.action = AMOTION_EVENT_ACTION_DOWN; assert(handle_event(&e) == 1); e.action = AMOTION_EVENT_ACTION_UP; assert(handle_event(&e) == 1);
+    assert(g_ev_ti == 1 && !strcmp(g_ev_tid, "t2") && dm_overlay_items(&it, 2400, 1080) == 1);
+    e.x = 200; e.y = 200; e.action = AMOTION_EVENT_ACTION_DOWN; assert(handle_event(&e) == 1 && touch_buttons == DM_BTN_B); e.action = AMOTION_EVENT_ACTION_UP; assert(handle_event(&e) == 1 && touch_buttons == 0);
+    // the menu takes the fingers: what the layout holds ends
+    e.action = AMOTION_EVENT_ACTION_DOWN; assert(handle_event(&e) == 1 && touch_buttons == DM_BTN_B);
+    atomic_store(&g_menu, 1); atomic_store(&g_tz_cancel, 1); tz_tick(); assert(!rt_active()); atomic_store(&g_menu, 0);   // (menu_open zeroes the game's input itself)
+    e.action = AMOTION_EVENT_ACTION_UP; handle_event(&e);
+    // off again: the classic controls are back, the layout draws nothing
+    menu_do(OVM_TOUCH); assert(!ev_on() && !dm_overlay_hidden(layout, minus) && dm_overlay_items(&it, 2400, 1080) == 0);
+    // a broken file leaves the game as it was
+    f = fopen(path, "w"); fputs("{'format'", f); fclose(f); tz_load(); assert(!g_ev_lib);
+    remove(path);
 }
 static void edge_stick(void) {
     width = layout ? 2400 : 1920; height = 1080;
@@ -495,7 +558,7 @@ static void edge_stick(void) {
 }
 
 int main(int argc, char **argv) {
-    assert(argc == 2); int test = atoi(argv[1]);
+    assert(argc >= 2); int test = atoi(argv[1]); g_test_dir = argc > 2 ? argv[2] : ".";
     if (test == 12) {   // Exit game: the first press arms ("Exit game?"), the second ends the game; any other row's press takes it back to plain
         menu_do(OVM_EXIT);
         assert(exits == 0 && atomic_load(&g_menu_exit_armed) == 1);
@@ -525,6 +588,7 @@ int main(int argc, char **argv) {
     if (test == 9) { for (layout = 0; layout < 2; layout++) no_menu_button(); return 0; }
     if (test == 8) { for (layout = 0; layout < 2; layout++) hidden_controls(); return 0; }
     if (test == 14) { touch_mode(); return 0; }
+    if (test == 15) { touch_layout(); return 0; }
     if (test == 7) { for (layout = 0; layout < 2; layout++) motion_handoff(); return 0; }
     if (test >= 4) { for (layout = 0; layout < 2; layout++) input_handoff(test); return 0; }
     for (layout = 0; layout < 2; layout++) for (int pads = 0; pads < 3; pads++) for (int touch = 0; touch < 2; touch++) {
@@ -584,7 +648,8 @@ int main(int argc, char **argv) {
             raise AssertionError(result.stdout + result.stderr)
 
     def run_case(self, case):
-        result = subprocess.run([str(self.exe), str(case)], capture_output=True, text=True, timeout=10)
+        with tempfile.TemporaryDirectory(prefix='nx2a_touch_') as folder:   # (a scratch folder for the cases that read files)
+            result = subprocess.run([str(self.exe), str(case), folder], capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_stick_edges_reach_full_output_with_fixed_sensitivity(self):
@@ -625,6 +690,9 @@ int main(int argc, char **argv) {
 
     def test_touch_mode_zones_turn_the_camera_hold_l3_on_a_double_tap_and_end_with_their_finger(self):
         self.run_case(14)
+
+    def test_an_eden_layout_takes_the_touches_hides_the_classic_gamepad_and_switches_templates(self):
+        self.run_case(15)
 
 
 if __name__ == '__main__':

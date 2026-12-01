@@ -13,7 +13,7 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-#define OVS_CURVE_MAX 8
+#define OVS_CURVE_MAX 16
 
 typedef struct {
     float sens_x, sens_y;       // 1 = a short edge per second reaches full speed at max_speed 1

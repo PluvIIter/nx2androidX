@@ -20,6 +20,7 @@
 #include <time.h>
 #include "overlay_layout.h"
 #include "pixel_font.h"
+#include "ov_items_draw.h"
 #include "overlay_vert.spv.h"
 #include "overlay_frag.spv.h"
 #include "rot_vert.spv.h"
@@ -103,6 +104,7 @@ void dm_picture_rect(float r[4]) { for (int i = 0; i < 4; i++) r[i] = (float)ato
 __attribute__((weak)) int dm_overlay_visible(void) { return 0; }
 __attribute__((weak)) float dm_overlay_scale(void) { return 1; }
 __attribute__((weak)) void dm_overlay_knob(int stick, float *dx, float *dy) { (void)stick; *dx = *dy = 0; }
+__attribute__((weak)) int dm_overlay_items(dm_ov_items *out, float W, float H) { (void)W; (void)H; out->n = 0; return 0; }   // front_android.c: the Eden layout's controls to draw
 __attribute__((weak)) int dm_overlay_zone(int i, float rect[4], char label[8]) { (void)i; (void)rect; (void)label; return 0; }   // front_android.c: the touch zones to draw
 __attribute__((weak)) int dm_overlay_touch_mode(void) { return 0; }   // front_android.c: touch zones on (settings.txt touch_mode=)
 __attribute__((weak)) int dm_overlay_stick_zone(void) { return 0; }   // front_android.c: the pause menu's Stick area (settings.txt stick_zone=)
@@ -802,7 +804,7 @@ static const char *ovm_mode(int i) { return i ? TR("Docked", "底座") : TR("Han
 static const char *ovm_pad(int i) { return i ? TR("Label", "标签") : TR("Position", "位置"); }   // a controller's face buttons (front_android.c pad_labels)
 static const char *ovm_target(int i) { return i ? TR("No limit", "不限帧") : "60 FPS"; }
 static const char *ovm_zone(int i) { return i ? TR("Half", "半屏") : TR("Circle", "圆圈"); }   // the sticks' touch area (dm_overlay_stick_zone); "Half screen" was the widest row, and the widest row sets every label's size (ov_menu_panel)
-static const char *ovm_touch(int i) { return i ? TR("Zones", "触控区") : TR("Classic", "经典"); }   // touch mode (dm_overlay_touch_mode): the circles and buttons alone, or the touch zones as well
+static const char *ovm_touch(int i) { return i ? TR("Custom", "自定义") : TR("Classic", "经典"); }   // touch mode (dm_overlay_touch_mode): the circles and buttons alone, or the touch zones as well
 static const char *ovm_seg(int it, int i) { return it == OVM_MODE ? ovm_mode(i) : it == OVM_PAD ? ovm_pad(i) : it == OVM_FG_TARGET ? ovm_target(i) : it == OVM_TOUCH ? ovm_touch(i) : ovm_zone(i); }   // a two-segment row's names
 static int ov_fps_tgt_cur(void) { const char *e = getenv("DM_FPS_TARGET"); int v = e ? atoi(e) : 0; return v == 60 ? 1 : v == 30 ? 2 : 0; }   // the frame-rate limit row's live value (the menu sets the switch)
 static int ov_gpu_turbo_cur(void) { const char *e = getenv("DM_GPU_TURBO"); return e && strcmp(e, "0") != 0; }   // the GPU turbo row's live value (on for any setting but 0: auto and need turbo too)
@@ -1037,8 +1039,10 @@ static void ov_raster(uint8_t *px, uint32_t w, uint32_t h, uint32_t sh) {
         int ls = ts; while (ls > 1 && PF_CAP * ls > fminf(b[2], b[3])) ls--;   // smaller on a small button (-, +)
         if (c->label[0]) ov_text(px, w, h, b[0], b[1], c->label, ls);
     }
-    { float y0 = 0, bh = (float)h; ov_band((float)w, (float)h, &y0, &bh);   // the player's own touch zones (touch.tsv show=1), over a theme or not: a rounded frame and its label
-      for (int i = 0; ; i++) {
+    { float y0 = 0, bh = (float)h; ov_band((float)w, (float)h, &y0, &bh);
+      dm_ov_items items;
+      if (dm_overlay_items(&items, (float)w, (float)h)) { ovd d = {px, w, h, dm_overlay_font()}; ovd_items(&d, y0, bh, &items); }   // an Eden layout (touch_layout.json): every control of it, in its own colours and opacity, over a theme or not
+      else for (int i = 0; ; i++) {   // the player's own touch zones (touch.tsv show=1): a rounded frame and its label
         float f[4]; char lab[8]; if (!dm_overlay_zone(i, f, lab)) break;
         float b[4] = {(f[0] + f[2] / 2) * w, y0 + (f[1] + f[3] / 2) * bh, f[2] * w / 2, f[3] * bh / 2};
         ov_ctl z; memset(&z, 0, sizeof z); z.kind = OV_BUTTON; z.w = f[2] * w; z.h = f[3] * bh;   // (round when as wide as high, else a rounded box: ov_corner)
@@ -1260,6 +1264,33 @@ static void ov_frame(VkCommandBuffer cb, int sp, const float b[4], float t, floa
     float x0 = b[0] - b[2] - t, x1 = b[0] + b[2] + t, y0 = b[1] - b[3] - t, y1 = b[1] + b[3] + t;
     ov_block(cb, sp, x0, y0, x1, y0 + t, alpha); ov_block(cb, sp, x0, y1 - t, x1, y1, alpha); ov_block(cb, sp, x0, y0 + t, x0 + t, y1 - t, alpha); ov_block(cb, sp, x1 - t, y0 + t, x1, y1 - t, alpha);
 }
+// What a finger does to an Eden layout's controls (the idle look is in the static layer, ovd_items): a held button or key lights, a held stick shows its circle and its knob where the finger has it
+static void ov_items_live(VkCommandBuffer cb, float W, float H, const dm_ov_items *o, float fo) {
+    float y0 = 0, bh = H; ov_band(W, H, &y0, &bh);
+    for (int i = 0; i < o->n; i++) {
+        const dm_ov_item *it = &o->it[i]; if (!(it->pressed & 0x80)) continue;
+        float x = it->x * W, y = y0 + it->y * bh, w = it->w * W, h = it->h * bh, cx = x + w / 2, cy = y + h / 2, a = 0.35f * fo, glow = 0.30f * fo;
+        switch (it->kind) {
+        case OVK_BUTTON: if (it->circle) ov_sprite(cb, SP_DISC, cx, cy, fminf(w, h) / 2 * 0.93f, glow); else ov_block(cb, SP_WHITE, x, y, x + w, y + h, 0.22f * fo); break;
+        case OVK_GROUP: {
+            float size = fminf(w, h) / 3;
+            for (int k = 0; k < 4; k++) if (it->pressed >> k & 1) {
+                if (!it->dpad) { float kx = k == 0 || k == 2 ? cx : k == 1 ? x + w - size / 2 : x + size / 2, ky = k == 1 || k == 3 ? cy : k == 0 ? y + size / 2 : y + h - size / 2; ov_sprite(cb, SP_DISC, kx, ky, size / 2 * 0.93f, glow); }
+                else if (k == 0) ov_block(cb, SP_WHITE, cx - size / 2, y, cx + size / 2, cy, 0.22f * fo);   // an arm of the cross: up right down left
+                else if (k == 1) ov_block(cb, SP_WHITE, cx, cy - size / 2, x + w, cy + size / 2, 0.22f * fo);
+                else if (k == 2) ov_block(cb, SP_WHITE, cx - size / 2, cy, cx + size / 2, y + h, 0.22f * fo);
+                else ov_block(cb, SP_WHITE, x, cy - size / 2, cx, cy + size / 2, 0.22f * fo);
+            }
+            break; }
+        case OVK_STICK: {
+            float r = it->radius * fminf(W, bh), sx = it->cx * W, sy = y0 + it->cy * bh;
+            if (it->trigger_only) ov_sprite(cb, SP_DISC, sx, sy, r, 0.18f * fo);   // an invisible stick shows its circle while it is held
+            ov_sprite(cb, SP_DISC, sx + it->kx * r, sy + it->ky * r, r * 0.34f, a + 0.25f * fo); break; }
+        case OVK_AREA: ov_block(cb, SP_WHITE, x, y, x + w, y + h, 0.08f * fo); break;
+        default: break;
+        }
+    }
+}
 static void ov_render(VkCommandBuffer cb, int mode, int menu, int fps) {
     float W = (float)g_sext.width, H = (float)g_sext.height, op = dm_overlay_opacity();
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); int64_t now = (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
@@ -1281,7 +1312,8 @@ static void ov_render(VkCommandBuffer cb, int mode, int menu, int fps) {
             for (int i = 1; i < OVE_GRID_ROWS; i++) { float y = y0 + i * step; ov_block(cb, SP_WHITE, 0, y - t / 2, W, y + t / 2, 0.20f); }
         }
     }
-    const ov_theme *th = g_tt[g_ov.lay].ready == 1 ? g_tt[g_ov.lay].t : NULL; int tbound = 0;   // (the theme's texture bound)
+    dm_ov_items items; int ni = (menu < 0 || edit) && mode == 1 ? dm_overlay_items(&items, W, H) : 0;   // an Eden layout draws every control itself: no theme sprites under it
+    const ov_theme *th = g_tt[g_ov.lay].ready == 1 && !ni ? g_tt[g_ov.lay].t : NULL; int tbound = 0;   // (the theme's texture bound)
     if ((menu < 0 || edit) && mode == 1 && th) {
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_ov.layout, 0, 1, &g_tt[g_ov.lay].set, 0, NULL); tbound = 1;
         ov_theme_draw(cb, th, op);
@@ -1301,6 +1333,7 @@ static void ov_render(VkCommandBuffer cb, int mode, int menu, int fps) {
                 ov_dpad_dir(k, &ox, &oy, &dr); ov_sprite(cb, SP_DISC, b[0] + ox * b[2], b[1] + oy * b[2], dr * b[2] * 0.93f, g);
             }
         }
+        if (ni) ov_items_live(cb, W, H, &items, fo);
     }
     for (int i = 0; i < OV_N; i++) if (OV_CTLS[i].kind == OV_MENU && mode && !ov_off(&OV_CTLS[i])) {   // the menu button, on top of the controls, where the player put it (not with DM_MENU_BUTTON=0)
         float ma = mode == 1 && (menu < 0 || edit) ? fmaxf(op, 0.5f) : OV_MENU_ALPHA;   // (findable at any opacity)

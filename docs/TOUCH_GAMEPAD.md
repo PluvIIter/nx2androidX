@@ -1,6 +1,6 @@
 # Touch mode: zones, camera swipe, gestures
 
-The on-screen gamepad has two modes. **Classic** is the drawn circles and buttons and nothing else. **Zones** (pause menu, Gamepad tab, *Touch mode*; `settings.txt` `touch_mode=1`) adds
+The on-screen gamepad has two modes. **Classic** is the drawn circles and buttons and nothing else. **Custom** (pause menu, Gamepad tab, *Touch mode*; `settings.txt` `touch_mode=1`) adds
 touch zones on top of it: areas of the screen that are not a drawn control but still do something. A finger that goes down on a drawn control belongs to that control; a finger that goes
 down in a zone belongs to the zone until it lifts, and never reaches the game's touch screen; every other finger is the game's, as before.
 
@@ -63,6 +63,44 @@ newest source that claimed it. So two fingers on one stick do not fight, a finge
 Turbo is never faster than the ticks that drive it. The menu, the text entry and the layout editor end every zone finger; an app that was away for more than 256 ms does not make
 the camera jump.
 
+## Layouts of the Eden touch app (touch_layout.json)
+
+A layout made with the touch editor of the Eden Android fork ([eden-android-touch](https://github.com/PluvIIter/eden-android-touch)) runs as it is. Export a template there
+(the file is an `eden-touch-bundle`, `{"format": "eden-touch-bundle", "version": 1, ...}`), copy it into the game's data pack folder as `touch_layout.json`, and turn on *Touch mode*:
+the layout is what the screen shows and does, and `touch.tsv` is not read for the zones. Without Touch mode, or without the file, nothing changes.
+
+What carries over (`nxnative/dm/android/ov_eden.h`, a rewrite in C of the fork's model, sanitizer, geometry and runtime):
+
+| Element | What it does here |
+|---|---|
+| Button | any combination of buttons; `turbo` at 1..60 Hz; a button that **switches template** (at once, or when it lifts if it also holds buttons) or **cycles an appearance preset** |
+| Button group, face style | four keys (X A B Y by default, any text and mapping each), one finger per key, a second finger on a held key is ignored |
+| Button group, d-pad style | up / right / down / left, the diagonals press two, the middle none; the finger may slide |
+| Stick | a visible circle of `stickDiameter` dp, or an invisible touch area (`triggerOnly`); `freeStick`, dead zone, `maximumDeflection`; an auxiliary button on push or on a double tap |
+| Swipe | the camera: a swipe preset (sensitivity, invert, swap, dp or short-edge scale, dead zone, exponent or curve, top speed, smoothing, turn smoothing, stop timeout) |
+| Gesture | a tap and eight directions, each buttons and/or a stick direction; on release or immediately, held or as a pulse; distance, pulse time, tap time and slop |
+| Look | per control colour and opacity, the template's own opacity, appearance presets (colour and opacity groups a button cycles), area borders with fill and name |
+| Screens | a layout is placed for the screen it was saved on; any other window gets the base screen scaled to fit and centred, as the fork does |
+| Touch screen | a finger on no control is the game's, as in the fork |
+
+*Touch mode* in the pause menu is on or off for the whole thing: with a layout, the classic gamepad is hidden (the menu button stays) and the layout is drawn instead. The template in use is
+kept in `settings.txt` (`touch_layout=<id>`); the opacity slider of the menu dims the layout as a whole (from 60% up it is drawn as made, below that it fades).
+
+What is checked, as the fork's own import does: a control the fork would refuse (an empty or unknown button, a bad range, a duplicate id, a place outside a saved screen, a camera without its
+preset) is left out with its reason, the first of which is logged (`[touch] touch_layout.json: ...`); a file that is not a bundle of version 1 is refused whole, and the game goes on with the classic
+gamepad. Files over 2 MB are not read.
+
+Where it differs from the fork, on purpose:
+
+* a cosmetic flag that the fork refuses (a border on a control that has no area, `hideSelf`) is ignored, not a reason to drop the control; a circular button that is not square is the circle of its smaller side;
+* a visible stick is the circle of its diameter, centred in its box;
+* the Visibility control, which the fork retired, is disabled, as the fork's own sanitizer does;
+* a button that switches to a template that is not in the file stays on the screen and does nothing (an export carries one template);
+* Home and Capture are accepted and send nothing (the pad has no bit for them);
+* `gameTemplates` (a template per title id) is not read: the file in a game's folder is that game's, `defaultTemplateId` (or the first template) is the one that starts;
+* touch times are taken when the app handles the event, not from the event's own time stamp;
+* a held control lights up white where the fork recolours it; nothing is drawn for the fork's editor or its test overlay.
+
 ## Not in this version
 
-A zone editor (touch.tsv is written by hand), importing and exporting profiles, a live test overlay for tuning the camera. Nothing in the format blocks them.
+An editor (touch.tsv is written by hand, an Eden layout is made in the Eden touch app), importing and exporting from the pause menu (the files are copied in by hand), a live test overlay for tuning the camera, locking a control. Nothing in the formats blocks them.

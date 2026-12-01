@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include "dm_input.h"
 #include "ov_input.h"
+#include "ov_items.h"
 // The overlay's UI language (implemented in front_android.c: DM_UI_LANG=zh|en, else device locale).
 int dm_ui_zh(void);
 #define TR(en, zh) (dm_ui_zh() ? (zh) : (en))
@@ -58,6 +59,7 @@ void dm_overlay_knob(int stick, float *dx, float *dy);
 // on a W x H window) to that point; 0 when the stick is at its place
 int dm_overlay_stick_zone(void);
 int dm_overlay_touch_mode(void);   // front_android.c: 1 while touch zones are on (settings.txt touch_mode=)
+int dm_overlay_items(dm_ov_items *out, float W, float H);   // front_android.c: the Eden layout's controls to draw (W, H: the presenter's window); the count, 0 when the layout is not in use
 int dm_overlay_zone(int i, float rect[4], char label[8]);   // front_android.c: the i-th touch zone to draw (touch.tsv show=1): x, y, w, h as fractions of the gamepad's window, its label; 0 when there is none
 int dm_overlay_stick_at(int stick, float W, float H, float b[4]);
 int64_t dm_overlay_pressed(int ctl, uint64_t bit);   // CLOCK_MONOTONIC ns of the press, 0 = not held
