@@ -148,7 +148,7 @@ static void menu_close(void) {}
 static _Atomic int g_set_rumble, g_set_fps, g_set_sr, g_set_labels, g_fps_ver, g_menu_tab, g_sv_st;
 static _Atomic int g_set_fps_tgt, g_set_gpu_turbo;   // front_android.c: the menu's frame-rate limit (0/60/30) and GPU turbo
 static _Atomic int g_set_stretch;   // front_android.c: the Fill screen switch (DM_VK_STRETCH / settings.txt stretch=)
-static _Atomic int g_set_touch, g_tz_cancel, g_cust_ver, g_set_opacity = 60;   // front_android.c: Touch mode, the zones' cancel request, the layout version, the gamepad's opacity
+static _Atomic int g_set_touch, g_tz_cancel, g_tz_fresh, g_cust_ver, g_set_opacity = 60;   // front_android.c: Touch mode, the zones' cancel request, the layout version, the gamepad's opacity
 static char g_tz_pname[OVT_NAME], g_ev_tid[OVE_ID], g_root[512];
 static int g_dpi = 420;
 static void tz_load(void); static void tz_apply(void); static void tz_apply_locked(void);
@@ -446,13 +446,22 @@ static void touch_mode(void) {
     // the menu takes the fingers: a zone's output ends at the next tick (and the zone lets go)
     e.action = AMOTION_EVENT_ACTION_DOWN; e.x = 1500; e.y = 200; assert(handle_event(&e) == 1);
     e.action = AMOTION_EVENT_ACTION_MOVE; for (int i = 0; i < 5; i++) { g_now_ns += 8 * 1000000LL; e.x += 6; assert(handle_event(&e) == 1); tz_tick(); }
-    assert(touch_sticks[2] != 0); atomic_store(&g_menu, 1); atomic_store(&g_tz_cancel, 1); tz_tick(); assert(!ovt_active(&g_tz)); atomic_store(&g_menu, 0);
+    assert(touch_sticks[2] != 0); atomic_store(&g_menu, 1); atomic_store(&g_tz_cancel, 1); atomic_store(&g_tz_fresh, 1); tz_tick(); assert(!ovt_active(&g_tz)); atomic_store(&g_menu, 0);
     e.action = AMOTION_EVENT_ACTION_UP; handle_event(&e);
     // a gesture's action switches the profile (and takes its opacity); the hide row goes with the old one
     tz_action(OVT_ACT_PROFILE_NEXT); assert(!strcmp(g_tzf.p[g_tz_prof].name, "quiet") && atomic_load(&g_set_opacity) == 40 && !dm_overlay_hidden(layout, minus) && !strcmp(g_tz_pname, "quiet"));
     { float rc[4]; char lab[8]; assert(!dm_overlay_zone(0, rc, lab)); }   // (the other profile draws no zone)
     tz_action(OVT_ACT_PROFILE_NEXT); assert(!strcmp(g_tzf.p[g_tz_prof].name, "play") && dm_overlay_hidden(layout, minus));
     tz_action(OVT_ACT_OPACITY_NEXT); assert(atomic_load(&g_set_opacity) == 20); tz_action(OVT_ACT_OPACITY_PREV); assert(atomic_load(&g_set_opacity) == 40);
+    // a finger that was the game's when the zones let go (the menu, the app in the background): it is ignored, not the game's touch any more, until a first finger comes down anew
+    tz_action(OVT_ACT_PROFILE_NEXT); assert(!strcmp(g_tzf.p[g_tz_prof].name, "quiet"));   // (the right half is no zone here)
+    e.action = AMOTION_EVENT_ACTION_DOWN; e.x = 1800; e.y = 200; touches = 0; assert(handle_event(&e) == 1 && touches == 1);
+    atomic_store(&g_tz_cancel, 1); atomic_store(&g_tz_fresh, 1);
+    e.action = AMOTION_EVENT_ACTION_MOVE; e.x += 30; handle_event(&e); assert(touches == 0);
+    e.action = AMOTION_EVENT_ACTION_UP; handle_event(&e); assert(touches == 0);
+    e.action = AMOTION_EVENT_ACTION_DOWN; e.x = 1800; handle_event(&e); assert(touches == 1);
+    e.action = AMOTION_EVENT_ACTION_UP; handle_event(&e); assert(touches == 0);
+    tz_action(OVT_ACT_PROFILE_NEXT); assert(!strcmp(g_tzf.p[g_tz_prof].name, "play"));
     // off again: the zones end, a free touch is the game's, the hide row is gone
     menu_do(OVM_TOUCH); assert(!atomic_load(&g_set_touch) && !dm_overlay_hidden(layout, minus));
     { float rc[4]; char lab[8]; assert(!dm_overlay_zone(0, rc, lab)); }   // (and with touch mode off nothing of the zones is drawn)
@@ -519,7 +528,7 @@ static void touch_layout(void) {
     e.x = 200; e.y = 200; e.action = AMOTION_EVENT_ACTION_DOWN; assert(handle_event(&e) == 1 && touch_buttons == DM_BTN_B); e.action = AMOTION_EVENT_ACTION_UP; assert(handle_event(&e) == 1 && touch_buttons == 0);
     // the menu takes the fingers: what the layout holds ends
     e.action = AMOTION_EVENT_ACTION_DOWN; assert(handle_event(&e) == 1 && touch_buttons == DM_BTN_B);
-    atomic_store(&g_menu, 1); atomic_store(&g_tz_cancel, 1); tz_tick(); assert(!rt_active()); atomic_store(&g_menu, 0);   // (menu_open zeroes the game's input itself)
+    atomic_store(&g_menu, 1); atomic_store(&g_tz_cancel, 1); atomic_store(&g_tz_fresh, 1); tz_tick(); assert(!rt_active()); atomic_store(&g_menu, 0);   // (menu_open zeroes the game's input itself)
     e.action = AMOTION_EVENT_ACTION_UP; handle_event(&e);
     // off again: the classic controls are back, the layout draws nothing
     menu_do(OVM_TOUCH); assert(!ev_on() && !dm_overlay_hidden(layout, minus) && dm_overlay_items(&it, 2400, 1080) == 0);

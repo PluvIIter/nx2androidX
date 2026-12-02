@@ -131,6 +131,7 @@ static _Atomic int g_set_grid;   // the layout editor's Snap to grid
 static _Atomic int g_set_touch;   // Touch mode (the pause menu's Gamepad tab, settings.txt touch_mode=): 0 the circles and buttons as before, 1 touch zones (ov_touch.h, docs/TOUCH_GAMEPAD.md)
 static char g_tz_pname[OVT_NAME];   // the touch profile in use (settings.txt touch_profile=), "" = the file's first
 static char g_ev_tid[OVE_ID];       // the Eden layout (touch_layout.json) template in use (settings.txt touch_layout=), "" = the file's default or first
+static _Atomic int g_tz_fresh;   // set with g_tz_cancel when the fingers that were down are not the zones' any more (the menu, the app in the background, a lost window focus): in Touch mode every finger down then is ignored until a new first finger comes down
 static _Atomic int g_tz_cancel;   // set by whoever takes the fingers away (the menu); the touch handler lets the zones go at its next turn
 static void tz_load(void); static void tz_apply(void); static void tz_apply_locked(void);   // (the touch zones' glue, below touch handling)
 static _Atomic int g_set_zone;   // the sticks' touch area: 0 their circles, 1 half the screen each (overlay_layout.h dm_overlay_stick_zone)
@@ -251,7 +252,7 @@ static void hold_sync(void) {
     pthread_mutex_unlock(&g_hold_mu);
 }
 static void shake_sensor(int on);   // the accelerometer, off in the background (input, below)
-static void go_background(void) { if (!atomic_load(&g_running) || atomic_exchange(&g_bg, 1)) return; dm_focus_set(2); dm_focus_set(3);   // through OutOfFocus, as a game sees HOME and then the suspension (front_mac.m does the same)
+static void go_background(void) { if (!atomic_load(&g_running) || atomic_exchange(&g_bg, 1)) return; atomic_store(&g_tz_cancel, 1); atomic_store(&g_tz_fresh, 1); dm_focus_set(2); dm_focus_set(3);   // through OutOfFocus, as a game sees HOME and then the suspension (front_mac.m does the same)
     hold_sync(); dm_gfx_suspend(1); shake_sensor(0); }
 static void go_foreground(void) { if (!atomic_load(&g_running) || !atomic_exchange(&g_bg, 0)) return; dm_gfx_suspend(0); hold_sync(); dm_focus_set(2); shake_sensor(1); }
 void dm_perf_gpu_release(void);   // perf_android.c: the GPU's clock control back to its governor (DM_GPU_TURBO)
@@ -278,7 +279,7 @@ static void immersive(ANativeActivity *a) {
     if ((*E)->ExceptionCheck(E)) (*E)->ExceptionClear(E);
     static int said; if (!said++) { if (ok) LOG("[front] system bars hidden, immersive-sticky (DM_IMMERSIVE=0 leaves them)"); else LOG("[RED] [front] the system bars could not be hidden (setSystemUiVisibility failed)"); }
 }
-static void on_window_focus(ANativeActivity *a, int focused) { if (focused) immersive(a); if (atomic_load(&g_running) && !atomic_load(&g_bg)) dm_focus_set(focused ? 1 : 2); }
+static void on_window_focus(ANativeActivity *a, int focused) { if (focused) immersive(a); else { atomic_store(&g_tz_cancel, 1); atomic_store(&g_tz_fresh, 1); } if (atomic_load(&g_running) && !atomic_load(&g_bg)) dm_focus_set(focused ? 1 : 2); }
 // A save manager's request, or a RomFS the app cannot read (romfs_readable), asked the app to end (ANativeActivity_onCreate): Activity.finish() when it is resumed, through JNI on the main thread.
 // ANativeActivity_finish, from onCreate or from here, left the activity on the screen (Y700, Android 16), and porter's am start -W waited out its timeout
 static _Atomic int g_quit;   // the menu's Exit and the boot's quit requests write it from their threads; on_resume reads it on the main one
@@ -784,7 +785,7 @@ static void menu_open(int hi) {
     stick_at_clear();
     if (g_pad_used) { pthread_mutex_lock(&g_slot_mu); for (int p = 0; p < DM_PLAYERS; p++) { g_btn[p] = 0; memset(g_ax[p], 0, sizeof g_ax[p]); pad_publish(p); } pthread_mutex_unlock(&g_slot_mu); }
     for (int i = 0; i < 32; i++) g_ptr_ctl[i] = 0;
-    atomic_store(&g_tz_cancel, 1);   // the touch zones let go too (their fingers are the menu's now)
+    atomic_store(&g_tz_cancel, 1); atomic_store(&g_tz_fresh, 1);   // the touch zones let go too (their fingers are the menu's now)
     dm_haptics_suspend(4, 1);   // (bits 1 and 2 are the iOS front end's reasons)
     hold_sync(); dm_overlay_redraw();
     LOG("[menu] opened: the game is paused");
@@ -1563,6 +1564,11 @@ static void touch_event(const struct dm_front_input *in) {
     pthread_mutex_lock(&g_tz_mu);
     if (atomic_exchange(&g_tz_cancel, 0)) tz_cancel();
     int zon = tz_on(); int64_t nowms = mono_ns() / 1000000; uint64_t held_rm = 0;
+    if (!zon) atomic_store(&g_tz_fresh, 0);
+    else if (atomic_load(&g_tz_fresh)) {   // the fingers that were down when the zones let go stay ignored (they are not the game's touches either) until a first finger comes down anew
+        if (act != AMOTION_EVENT_ACTION_DOWN) { dm_touch_set(NULL, 0); pthread_mutex_unlock(&g_tz_mu); return; }
+        atomic_store(&g_tz_fresh, 0);
+    }
     if (zon) tz_configure(W, H);
     if (act == AMOTION_EVENT_ACTION_DOWN || act == AMOTION_EVENT_ACTION_POINTER_DOWN) {
         int i = act == AMOTION_EVENT_ACTION_DOWN ? 0 : ai, id = in->p[i].id & 31;
@@ -1642,7 +1648,7 @@ static void pad_mark_used(int32_t device, int p) {   // p: the player its input 
 // ---- 引导与生命周期的中性入口（front_input.h）：NativeActivity 的壳与 App 的适配层共用 ----
 void dm_front_pause(void) { go_background(); dm_perf_gpu_release(); }
 void dm_front_resume(void) { go_foreground(); }
-void dm_front_focus(int focused) { if (atomic_load(&g_running) && !atomic_load(&g_bg)) dm_focus_set(focused ? 1 : 2); }
+void dm_front_focus(int focused) { if (!focused) { atomic_store(&g_tz_cancel, 1); atomic_store(&g_tz_fresh, 1); } if (atomic_load(&g_running) && !atomic_load(&g_bg)) dm_focus_set(focused ? 1 : 2); }
 void dm_front_destroy(void) { dm_perf_gpu_release(); _exit(0); }   // one game per process
 int dm_front_quit_pending(void) { return g_quit; }
 void dm_front_window_created(ANativeWindow *w) { pthread_mutex_lock(&g_win_mu); g_win = w; pthread_mutex_unlock(&g_win_mu); }
