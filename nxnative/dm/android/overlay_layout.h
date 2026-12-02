@@ -5,6 +5,8 @@
 #include <math.h>
 #include <stdlib.h>
 #include "dm_input.h"
+#include "ov_input.h"
+#include "ov_items.h"
 // The overlay's UI language (implemented in front_android.c: DM_UI_LANG=zh|en, else device locale).
 int dm_ui_zh(void);
 #define TR(en, zh) (dm_ui_zh() ? (zh) : (en))
@@ -16,14 +18,7 @@ typedef struct { int kind; float ax, x, y, w, h; uint64_t btn; const char *label
 static const ov_ctl OV_LAYOUTS[2][DM_AOV_N] = {{DM_AOV_TABLET}, {DM_AOV_PHONE}};
 #define OV_N DM_AOV_N
 // Touch sticks start at the finger's down point; the right stick has finer low-speed aiming.
-static inline void ov_touch_stick(float x, float y, float radius, int right, float *dx, float *dy) {
-    if (radius <= 0) { *dx = *dy = 0; return; }
-    float m = hypotf(x, y) / radius;
-    if (m <= 0.05f) { *dx = *dy = 0; return; }
-    float v = fminf((m - 0.05f) / 0.95f, 1.0f);
-    if (right) v *= 0.7f + 0.3f * v;
-    *dx = x / (m * radius) * v; *dy = y / (m * radius) * v;
-}
+static inline void ov_touch_stick(float x, float y, float radius, int right, float *dx, float *dy) { ovi_stick_curve(x, y, radius, right, dx, dy); }
 // the layout in use: the phone's when the window is at least OV_PHONE_ASPECT wide for its height (a 20:9 phone is 2.2, a 16:10 tablet 1.6), else the tablet's
 #define OV_PHONE_ASPECT 1.9f
 // DM_OVERLAY_SPLIT=1 (start-up, off by default): a window narrower than 3:2 (an unfolded Galaxy Z Fold: 2184 x 1968; a 4:3 tablet; a split-screen window) can put the
@@ -63,6 +58,9 @@ void dm_overlay_knob(int stick, float *dx, float *dy);
 // (as a touch on the circle is: g_ptr_origin), so no touch of the game's touch screen is left there. dm_overlay_stick_at moves a held stick's centre (b: ov_box,
 // on a W x H window) to that point; 0 when the stick is at its place
 int dm_overlay_stick_zone(void);
+int dm_overlay_touch_mode(void);   // front_android.c: 1 while touch zones are on (settings.txt touch_mode=)
+int dm_overlay_items(dm_ov_items *out, float W, float H);   // front_android.c: the Eden layout's controls to draw (W, H: the presenter's window); the count, 0 when the layout is not in use
+int dm_overlay_zone(int i, float rect[4], char label[8]);   // front_android.c: the i-th touch zone to draw (touch.tsv show=1): x, y, w, h as fractions of the gamepad's window, its label; 0 when there is none
 int dm_overlay_stick_at(int stick, float W, float H, float b[4]);
 int64_t dm_overlay_pressed(int ctl, uint64_t bit);   // CLOCK_MONOTONIC ns of the press, 0 = not held
 // the player's own layout (the layout editor; the menu button can also be dragged any time, where it hides nothing of the game's): a control's centre as
@@ -235,12 +233,13 @@ static inline int fpso_scale(int base, int size) { return size == FPSO_SMALL ? (
 // (x, y, width, height: the window's for touches, the raster's for drawing), so the touches and the drawing agree ----
 enum { OVM_OVERLAY, OVM_OPACITY, OVM_EDIT, OVM_RUMBLE, OVM_FPS, OVM_SR, OVM_STRETCH, OVM_SHARP, OVM_MODE, OVM_EXPORT, OVM_IMPORT, OVM_PAD, OVM_AUDIO,
        OVM_FPS_TGT, OVM_OC, OVM_FRAMEGEN, OVM_FG_TARGET, OVM_FG_IMPORT,
-       OVM_ROW_FPS, OVM_ROW_SOC, OVM_ROW_BAT, OVM_ROW_DRV, OVM_ROW_GRAPH, OVM_POS, OVM_COLOUR, OVM_OUTLINE, OVM_SIZE, OVM_ZONE, OVM_RESUME, OVM_EXIT, OVM_TAB, OVM_N };   // OVM_TAB: the tabs' row;
+       OVM_ROW_FPS, OVM_ROW_SOC, OVM_ROW_BAT, OVM_ROW_DRV, OVM_ROW_GRAPH, OVM_POS, OVM_COLOUR, OVM_OUTLINE, OVM_SIZE, OVM_ZONE, OVM_TOUCH, OVM_RESUME, OVM_EXIT, OVM_TAB, OVM_N };   // OVM_TAB: the tabs' row;
             // OVM_EXIT: the bottom row's Exit game half — the row keeps OVM_RESUME as its item, the draw and menu_touch split it at one midline
             // OVM_FPS_TGT: the game's frame-rate limit, one value on with each press (the game's own, 60, 30 — DM_FPS_TARGET, live);
             // OVM_OC: the GPU's turbo clock, on or off (DM_GPU_TURBO, live); neither has a bit of its own in dm_menu_state — a press bumps the change toggle (bit 30), as the stick area's row does
             // OVM_FRAMEGEN, OVM_FG_TARGET, OVM_FG_IMPORT: the Android frame-generation switch, target and DLL import (not listed in the Linux tab table)
             // OVM_ZONE: the sticks' touch area, their circles or half the screen each (dm_overlay_stick_zone);
+            // OVM_TOUCH: Touch mode, the circles and buttons as before or touch zones too (a floating stick, a camera swipe, gesture areas: ov_touch.h, dm_overlay_touch_mode);
             // OVM_ROW_*: the counter's rows on or off; OVM_POS .. OVM_SIZE: its corner, colour, outline and size, one value on with each press (fpso_step below);
             // OVM_EDIT: the layout editor; OVM_MODE: handheld (performance) or docked (resolution); OVM_EXPORT, OVM_IMPORT: the save manager (saves_android.c);
             // OVM_SR: Super resolution (the present pass upscales the game's picture into a larger window); OVM_SHARP: its Sharpness slider (0 to 100 percent by 25);
@@ -262,7 +261,7 @@ static const int OVM_TAB_ITEMS[OVM_TABS][OVM_PER_TAB] = {{OVM_RUMBLE, OVM_PAD, -
 static const char *const OVM_TAB_NAMES_EN[OVM_TABS] = {"Gamepad", "Game", "Picture", "Counter", "Style"};
 static const char *const OVM_TAB_NAMES_ZH[OVM_TABS] = {"手柄", "游戏", "画面", "计数", "样式"};
 #else
-static const int OVM_TAB_ITEMS[OVM_TABS][OVM_PER_TAB] = {{OVM_OVERLAY, OVM_OPACITY, OVM_EDIT, OVM_ZONE, OVM_RUMBLE, OVM_PAD, OVM_AUDIO, -1, -1, -1, -1},
+static const int OVM_TAB_ITEMS[OVM_TABS][OVM_PER_TAB] = {{OVM_OVERLAY, OVM_OPACITY, OVM_EDIT, OVM_ZONE, OVM_TOUCH, OVM_RUMBLE, OVM_PAD, OVM_AUDIO, -1, -1, -1},
                                                          {OVM_FPS, OVM_MODE, OVM_FPS_TGT, OVM_OC, OVM_EXPORT, OVM_IMPORT, -1, -1, -1, -1, -1},
                                                          {OVM_SR, OVM_STRETCH, OVM_SHARP, OVM_FRAMEGEN, OVM_FG_TARGET, OVM_FG_IMPORT, -1, -1, -1, -1, -1},
                                                          {OVM_ROW_FPS, OVM_ROW_SOC, OVM_ROW_BAT, OVM_ROW_DRV, OVM_ROW_GRAPH, -1, -1, -1, -1, -1, -1},

@@ -14,6 +14,8 @@
 #include "locale_android.h"   // select_game_language: the game's language from the device's locale
 #include "pad_slots.h"
 #include "overlay_layout.h"
+#include "ov_eden.h"
+#include "ov_touch.h"
 #include "stick_axis.h"
 #include "pixel_font.h"
 #include "saves_android.h"
@@ -126,6 +128,11 @@ static _Atomic int g_set_sharp;   // its Sharpness, percent by 25 (the menu's sl
 static _Atomic int g_set_fps_tgt;   // the game's frame-rate limit from the menu: 0 the game's own, 60 or 30 (DM_FPS_TARGET, applied over env.txt's once chosen; settings.txt fps_target=)
 static _Atomic int g_set_gpu_turbo;   // the GPU's turbo clock from the menu (DM_GPU_TURBO=1; settings.txt gpu_turbo=)
 static _Atomic int g_set_grid;   // the layout editor's Snap to grid
+static _Atomic int g_set_touch;   // Touch mode (the pause menu's Gamepad tab, settings.txt touch_mode=): 0 the circles and buttons as before, 1 touch zones (ov_touch.h, docs/TOUCH_GAMEPAD.md)
+static char g_tz_pname[OVT_NAME];   // the touch profile in use (settings.txt touch_profile=), "" = the file's first
+static char g_ev_tid[OVE_ID];       // the Eden layout (touch_layout.json) template in use (settings.txt touch_layout=), "" = the file's default or first
+static _Atomic int g_tz_cancel;   // set by whoever takes the fingers away (the menu); the touch handler lets the zones go at its next turn
+static void tz_load(void); static void tz_apply(void); static void tz_apply_locked(void);   // (the touch zones' glue, below touch handling)
 static _Atomic int g_set_zone;   // the sticks' touch area: 0 their circles, 1 half the screen each (overlay_layout.h dm_overlay_stick_zone)
 // the menu button in play (issue #397): env.txt's DM_MENU_BUTTON=0 (porter port --no-menu-button) leaves it out, as a control the player hid (dm_overlay_hidden):
 // not drawn and not touchable, on the gamepad and over the pause menu, so its corner of the screen is the game's. Back (the system's back gesture or key) and a
@@ -136,6 +143,7 @@ static _Atomic int g_set_labels = -1;   // a controller's face buttons by their 
 // and control: x + 1, y + 1 in 1/10000 of the window's width and height (0 = the layout's place), the size factor in 1/1000 (0 = 1), 1 when hidden
 #define CUST_K 4
 static _Atomic int g_cust[2][2][DM_AOV_N][CUST_K], g_cust_ver, g_edit;
+static _Atomic int g_tz_cust[DM_AOV_N][4];   // the touch profile's own hide / move / scale rows (ov_touch.h ovt_move), the same encoding as g_cust: x + 1, y + 1, size in 1/1000, hidden; the player's own layout wins
 static const char *const LAYOUT_NAMES[2] = {"tablet", "phone"};
 static int ctl_named(const char *n) { for (int i = 0; i < OV_N; i++) if (!strcmp(OV_LAYOUTS[0][i].name, n)) return i; return -1; }
 int dm_opmode(void); void dm_set_opmode(int m);   // hle_oe.c: 0 handheld, 1 docked; a change reaches the game as the Switch's operation mode notification
@@ -184,6 +192,9 @@ static void settings_load(void) {
         else if (sscanf(line, "opacity=%d", &v) == 1) atomic_store(&g_set_opacity, v < OV_OPACITY_MIN ? OV_OPACITY_MIN : v > OV_OPACITY_MAX ? OV_OPACITY_MAX : v);
         else if (sscanf(line, "grid=%d", &v) == 1) atomic_store(&g_set_grid, v != 0);
         else if (sscanf(line, "stick_zone=%d", &v) == 1) atomic_store(&g_set_zone, v != 0);
+        else if (sscanf(line, "touch_mode=%d", &v) == 1) atomic_store(&g_set_touch, v != 0);
+        else if (!strncmp(line, "touch_layout=", 13)) { char n[OVE_ID]; if (sscanf(line + 13, "%39[^\r\n]", n) == 1) snprintf(g_ev_tid, sizeof g_ev_tid, "%s", n); }
+        else if (!strncmp(line, "touch_profile=", 14)) { char n[OVT_NAME]; if (sscanf(line + 14, "%23[A-Za-z0-9._-]", n) == 1) snprintf(g_tz_pname, sizeof g_tz_pname, "%s", n); }
         else if (sscanf(line, "labels=%d", &v) == 1) atomic_store(&g_set_labels, v != 0);
         else if (!strncmp(line, "ui=", 3)) {   // ui=<layout>,<control>,<x>,<y>,<size>[,<hidden>]: x, y in 1/10000 of the window (-1 the layout's place), size in 1/1000
             char lay[16], name[32]; int x, y, z, hid = 0, l, i;
@@ -197,6 +208,7 @@ static void settings_load(void) {
         else if (sscanf(line, "menu_y=%d", &v) == 1 && v >= 0 && v <= 10000) { int m = ctl_named("menu"); for (int l = 0; l < 2 && m >= 0; l++) atomic_store(&g_cust[0][l][m][1], v + 1); }   // the editor
     }
     if (f) fclose(f);
+    tz_load();
     // A touch-only game's profile (DM_TOUCH): until the player sets Show gamepad themselves, the game starts with the gamepad hidden, so with dm_overlay_visible() == 2
     // every touch goes to the game's touch screen and only the menu button answers. The player's own switch is saved and wins on the next start.
     if (!seen_overlay) { const char *e = getenv("DM_TOUCH"); if (e && atoi(e)) atomic_store(&g_set_overlay, 0); }
@@ -208,6 +220,7 @@ static void settings_save(void) {
             atomic_load(&g_set_fps), atomic_load(&g_set_sr), atomic_load(&g_set_stretch), atomic_load(&g_set_sharp), atomic_load(&g_set_opacity), atomic_load(&g_set_grid), atomic_load(&g_set_zone),
             atomic_load(&g_set_fps_tgt), atomic_load(&g_set_gpu_turbo));
     fps_opt_write(f);
+    fprintf(f, "touch_mode=%d\n", atomic_load(&g_set_touch)); if (g_tz_pname[0]) fprintf(f, "touch_profile=%s\n", g_tz_pname); if (g_ev_tid[0]) fprintf(f, "touch_layout=%s\n", g_ev_tid);
     if (atomic_load(&g_set_labels) >= 0) fprintf(f, "labels=%d\n", atomic_load(&g_set_labels));   // (only once the player chose: until then env.txt decides)
     fprintf(f, "framegen=%d\nframegen_target=%d\n", atomic_load(&g_set_framegen), atomic_load(&g_set_fg_target));
     for (int l = 0; l < 2; l++) for (int i = 0; i < OV_N; i++) {
@@ -504,13 +517,16 @@ int dm_overlay_custom(int layout, int ctl, float *x, float *y, float *s) {   // 
     if (layout < 0 || layout > 1 || ctl < 0 || ctl >= OV_N) return 0;
     _Atomic int *c = g_cust[atomic_load(&g_edit) ? 1 : 0][layout][ctl]; int cx = atomic_load(&c[0]), cy = atomic_load(&c[1]), z = atomic_load(&c[2]);
     *s = z ? z / 1000.0f : 1;
+    if (!z && atomic_load(&g_tz_cust[ctl][2])) *s = atomic_load(&g_tz_cust[ctl][2]) / 1000.0f;   // (the touch profile's size, where the player set none)
+    if (!cx || !cy) { cx = atomic_load(&g_tz_cust[ctl][0]); cy = atomic_load(&g_tz_cust[ctl][1]); }   // (and its place)
     if (!cx || !cy) return 0;
     *x = (cx - 1) / 10000.0f; *y = (cy - 1) / 10000.0f; return 1;
 }
 int dm_overlay_custom_ver(void) { return atomic_load(&g_cust_ver); }
 int dm_overlay_hidden(int layout, int ctl) {
     return layout >= 0 && layout <= 1 && ctl >= 0 && ctl < OV_N
-        && (atomic_load(&g_cust[atomic_load(&g_edit) ? 1 : 0][layout][ctl][3]) || (OV_LAYOUTS[layout][ctl].kind == OV_MENU && !atomic_load(&g_menu_btn)));
+        && (atomic_load(&g_cust[atomic_load(&g_edit) ? 1 : 0][layout][ctl][3]) || (OV_LAYOUTS[layout][ctl].kind != OV_MENU && atomic_load(&g_tz_cust[ctl][3]))
+            || (OV_LAYOUTS[layout][ctl].kind == OV_MENU && !atomic_load(&g_menu_btn)));
 }
 int dm_overlay_off(int layout, int ctl) { return !atomic_load(&g_edit) && dm_overlay_hidden(layout, ctl); }
 float dm_overlay_opacity(void) { return atomic_load(&g_set_opacity) / 100.0f; }
@@ -537,6 +553,7 @@ float dm_overlay_scale(void) {
 void dm_overlay_knob(int stick, float *dx, float *dy) { *dx = atomic_load(&g_knob[stick][0]) / 10000.0f; *dy = atomic_load(&g_knob[stick][1]) / 10000.0f; }
 static _Atomic int g_stick_at[2][2];   // Stick area half screen: a held stick's centre, x + 1, y + 1 in 1/10000 of the window's width and height (0 = at its place)
 int dm_overlay_stick_zone(void) { return atomic_load(&g_set_zone); }
+int dm_overlay_touch_mode(void) { return atomic_load(&g_set_touch); }
 int dm_overlay_stick_at(int stick, float W, float H, float b[4]) {
     int x = atomic_load(&g_stick_at[stick & 1][0]), y = atomic_load(&g_stick_at[stick & 1][1]);
     if (!x || !y) return 0;
@@ -767,6 +784,7 @@ static void menu_open(int hi) {
     stick_at_clear();
     if (g_pad_used) { pthread_mutex_lock(&g_slot_mu); for (int p = 0; p < DM_PLAYERS; p++) { g_btn[p] = 0; memset(g_ax[p], 0, sizeof g_ax[p]); pad_publish(p); } pthread_mutex_unlock(&g_slot_mu); }
     for (int i = 0; i < 32; i++) g_ptr_ctl[i] = 0;
+    atomic_store(&g_tz_cancel, 1);   // the touch zones let go too (their fingers are the menu's now)
     dm_haptics_suspend(4, 1);   // (bits 1 and 2 are the iOS front end's reasons)
     hold_sync(); dm_overlay_redraw();
     LOG("[menu] opened: the game is paused");
@@ -869,6 +887,7 @@ static void menu_do(int item) {
     else if (item == OVM_MODE) { dm_set_opmode(dm_opmode() ? 0 : 1); settings_save(); }   // the game takes it when it goes on
     else if (item == OVM_PAD) { atomic_store(&g_set_labels, !pad_labels()); settings_save(); }   // at once (pad_labels)
     else if (item == OVM_ZONE) { atomic_store(&g_set_zone, !atomic_load(&g_set_zone)); atomic_fetch_add(&g_fps_ver, 1); settings_save(); }   // (no bit of dm_menu_state is free: the change count draws the panel again)
+    else if (item == OVM_TOUCH) { atomic_store(&g_set_touch, !atomic_load(&g_set_touch)); tz_apply(); atomic_fetch_add(&g_fps_ver, 1); settings_save(); }   // (the change count draws the panel again, as the stick area's row does)
     else if (item == OVM_TAB) { menu_tab(atomic_load(&g_menu_tab) + 1); return; }
     else if (item == OVM_EDIT) { dm_haptics_android_tap(); ed_open(); return; }
     else if (item == OVM_OPACITY) return;   // (the slider is dragged, or stepped with left and right)
@@ -1330,11 +1349,202 @@ int front_text_input(const char *title, const char *sub, const char *guide, cons
 }
 
 __attribute__((weak)) void dm_picture_rect(float r[4]);   // gfx_vk_present.c
+// ---- Touch mode (ov_touch.h, docs/TOUCH_GAMEPAD.md): the screen's free areas are zones: the left half a floating stick whose double tap holds L3, the right half a camera swipe, gesture
+// areas from the player's touch.tsv. A finger that goes down on a drawn control is that control's (as before); one that goes down in a zone is the zone's; the rest are the game's
+// touch screen. Zones, held remapped buttons, turbo and gesture pulses are sources of one ov_input (ov_touch.h), merged here with what the circles and buttons send. The touch
+// handler runs on the input thread or the app's UI thread, the ticks (turbo, pulses, the camera's smoothing) on a thread of their own that sleeps while there is nothing to tick: one lock
+static pthread_mutex_t g_tz_mu = PTHREAD_MUTEX_INITIALIZER, g_tk_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_tk_cv = PTHREAD_COND_INITIALIZER;
+static ovt g_tz; static ovt_file g_tzf; static int g_tz_prof, g_tz_loaded, g_tz_dirty = 1, g_tz_w, g_tz_h, g_tz_lay = -1; static float g_tz_sc;
+static struct { uint64_t btn; float hz; } g_tz_rm[OV_N];     // the profile's remapped drawn buttons (btn 0: not remapped)
+static uint64_t g_tz_held;                                    // the remapped buttons held now (a bit per control)
+static uint64_t g_tz_leg_btn; static int32_t g_tz_leg[4]; static float g_tz_leg_kn[2][2], g_tz_leg_at[2][2]; static int g_tz_leg_held[2];   // what the circles and buttons sent in the last touch event: ticks merge the zones into it
+static int g_ptr_zone[32];                                    // pointer id -> 1 when a touch zone holds it
+static _Atomic int g_tz_wants;                                // the zones need ticks (a camera swipe, a turbo button, a pulse)
+static _Atomic int g_tz_show[OVT_MAX_ZONES][4], g_tz_nshow; static char g_tz_label[OVT_MAX_ZONES][8];   // the zones to draw (touch.tsv show=1): x, y, w, h in 1/10000 of the gamepad's window; read by the present thread, which must not wait for the touch handler's lock
+static void tz_kick(void);
+static int tz_on(void) { return atomic_load(&g_set_touch) && g_tz_loaded; }
+// A layout of the Eden touch app (touch_layout.json beside touch.tsv: ov_eden.h) takes the place of touch.tsv's zones: every control of it is the layout's, the circles and buttons of the
+// classic gamepad are hidden (the menu button stays), and what the layout does not take is still the game's touch screen. The two runtimes answer the same calls: the rt_ functions below
+static ove_lib *g_ev_lib; static ove g_ev; static int g_ev_ti; static float g_ev_y0;
+static int ev_on(void) { return g_ev_lib && tz_on(); }
+static int rt_down(int id, float x, float y, int64_t ms) { return ev_on() ? ove_down(&g_ev, id, x, y - g_ev_y0, ms) : ovt_down(&g_tz, id, x, y, ms); }
+static void rt_move(int id, float x, float y, int64_t ms) { if (ev_on()) ove_move_to(&g_ev, id, x, y - g_ev_y0, ms); else ovt_move_to(&g_tz, id, x, y, ms); }
+static void rt_up(int id, float x, float y, int64_t ms) { if (ev_on()) ove_up(&g_ev, id, x, y - g_ev_y0, ms); else ovt_up(&g_tz, id, x, y, ms); }
+static void rt_cancel(int id) { if (ev_on()) ove_cancel(&g_ev, id); else ovt_cancel(&g_tz, id); }
+static int rt_active(void) { return ev_on() ? ove_active(&g_ev) : ovt_active(&g_tz); }
+static int rt_needs_tick(void) { return ev_on() ? ove_needs_tick(&g_ev) : ovt_needs_tick(&g_tz); }
+static void rt_tick(int64_t ms) { if (ev_on()) ove_tick(&g_ev, ms); else ovt_tick(&g_tz, ms); }
+static int rt_haptic(void) { return ev_on() ? ove_take_haptic(&g_ev) : ovt_take_haptic(&g_tz); }
+static void tz_configure(float W, float H) {   // the zone runtime for this window: its stick circles, the band under a picture and the density; any change lets the fingers go
+    int l = dm_overlay_layout(); float sc = dm_overlay_scale();
+    if (!g_tz_dirty && W == (float)g_tz_w && H == (float)g_tz_h && l == g_tz_lay && sc == g_tz_sc) return;
+    float y0 = 0, bh = H, r[2] = {0.12f * H, 0.12f * H};
+    ov_band(W, H, &y0, &bh);
+    if (ev_on()) { g_ev_y0 = y0; ove_configure(&g_ev, g_ev_lib, g_ev_ti, W, bh, g_dpi > 0 && g_dpi < 0xfffe ? (float)g_dpi / 160.0f : 2.625f); g_tz_w = (int)W; g_tz_h = (int)H; g_tz_lay = l; g_tz_sc = sc; g_tz_dirty = 0; g_tz_held = 0; return; }
+    for (int i = 0; i < OV_N; i++) if (OV_CTLS[i].kind == OV_STICK_L || OV_CTLS[i].kind == OV_STICK_R) { float b[4]; ov_box(&OV_CTLS[i], W, H, b); r[OV_CTLS[i].kind == OV_STICK_R] = b[2]; }
+    ovt_configure(&g_tz, &g_tzf, g_tz_prof, W, H, y0, bh, g_dpi > 0 && g_dpi < 0xfffe ? (float)g_dpi / 160.0f : 2.625f, r[0], r[1]);
+    g_tz_w = (int)W; g_tz_h = (int)H; g_tz_lay = l; g_tz_sc = sc; g_tz_dirty = 0; g_tz_held = 0;
+}
+static void tz_cancel(void) { ovt_cancel_all(&g_tz); ove_cancel_all(&g_ev); g_tz_held = 0; }   // (a finger a zone had stays the zone's, and ignored, until it lifts: g_ptr_zone)
+static void tz_commit(void) { int w = rt_needs_tick(); atomic_store(&g_tz_wants, w); if (w) tz_kick(); }   // (call with g_tz_mu held)
+// The touch handler's last step and the ticks': the buttons, the sticks (their knobs and where they are drawn) go to the game
+static void touch_publish(uint64_t btn, int32_t lx, int32_t ly, int32_t rx, int32_t ry, float kn[2][2], float at[2][2], const int held[2], uint64_t tap) {   // tap: the buttons whose press gives a haptic tick (not a turbo's toggling)
+    uint64_t previous = atomic_exchange(&g_touch_btn, btn);
+    uint64_t down = btn & ~previous, up = previous & ~btn; int64_t now = mono_ns();
+    for (int b = 0; b < 16; b++) { if (down >> b & 1) atomic_store(&g_press_t[b], now); else if (up >> b & 1) atomic_store(&g_press_t[b], 0); }
+    if (down & tap) dm_haptics_android_tap();   // a tick for each button (or d-pad direction) the finger reaches
+    for (int s = 0; s < 2; s++) for (int a = 0; a < 2; a++) atomic_store(&g_knob[s][a], (int)(kn[s][a] * 10000));
+    for (int s = 0; s < 2; s++) for (int a = 0; a < 2; a++) atomic_store(&g_stick_at[s][a], at[s][0] < 0 ? 0 : 1 + (int)lroundf(at[s][a] * 10000));
+    for (int s = 0; s < 2; s++) if (!held[s]) atomic_store(&g_stick_t[s], 0); else if (!atomic_load(&g_stick_t[s])) atomic_store(&g_stick_t[s], now);
+    dm_input_set(btn, lx, ly, rx, ry);
+}
+// What the zones add to what the circles and buttons sent: their buttons, and a stick's vector where no circle holds that stick (a circle under a finger wins)
+static void tz_merge(uint64_t *btn, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry, float kn[2][2], float at[2][2], int held[2], float W, float H) {
+    g_tz_leg_btn = *btn;   // (what the next tick starts from)
+    g_tz_leg[0] = *lx; g_tz_leg[1] = *ly; g_tz_leg[2] = *rx; g_tz_leg[3] = *ry; memcpy(g_tz_leg_kn, kn, sizeof g_tz_leg_kn); memcpy(g_tz_leg_at, at, sizeof g_tz_leg_at); memcpy(g_tz_leg_held, held, sizeof g_tz_leg_held);
+    uint64_t zb; ov_vec st[2]; if (ev_on()) ove_output(&g_ev, &zb, st); else ovt_output(&g_tz, &zb, st); *btn |= zb;
+    for (int s = 0; s < 2; s++) {
+        if (held[s]) continue;
+        float ox, oy, kx, ky;
+        if (!ev_on() && ovt_view(&g_tz, s, &ox, &oy, &kx, &ky)) { held[s] = 1; kn[s][0] = kx; kn[s][1] = ky; if (ox >= 0) { at[s][0] = ox / W; at[s][1] = oy / H; } }
+        int32_t x = (int32_t)(st[s].x * DM_STICK_MAX), y = (int32_t)(st[s].y * DM_STICK_MAX);
+        if (s == 0) { *lx = x; *ly = y; } else { *rx = x; *ry = y; }
+    }
+}
+static void tz_dirty_cfg(void) {   // a layout switch: the runtime is made again from the window's size, the drawing rasterizes again (call with g_tz_mu held)
+    g_tz_dirty = 1; if (g_tz_w > 0) tz_configure((float)g_tz_w, (float)g_tz_h);
+    atomic_fetch_add(&g_cust_ver, 1); dm_overlay_redraw();
+}
+static void tz_action(int a) {   // a gesture's pad action: the opacity steps through 80 / 60 / 40 / 20, the profile through the file's
+    if (a == OVT_ACT_OPACITY_NEXT || a == OVT_ACT_OPACITY_PREV) {
+        static const int L[4] = {80, 60, 40, 20}; int v = atomic_load(&g_set_opacity), i = 0;
+        for (int k = 0; k < 4; k++) if (abs(L[k] - v) < abs(L[i] - v)) i = k;
+        i = (i + (a == OVT_ACT_OPACITY_NEXT ? 1 : 3)) % 4; atomic_store(&g_set_opacity, L[i]); settings_save(); dm_overlay_redraw(); LOG("[touch] opacity %d%%", L[i]);
+    } else if ((a == OVT_ACT_PROFILE_NEXT || a == OVT_ACT_PROFILE_PREV) && g_tzf.n > 1) {
+        g_tz_prof = (g_tz_prof + (a == OVT_ACT_PROFILE_NEXT ? 1 : g_tzf.n - 1)) % g_tzf.n;
+        snprintf(g_tz_pname, sizeof g_tz_pname, "%s", g_tzf.p[g_tz_prof].name);
+        if (g_tzf.p[g_tz_prof].opacity) atomic_store(&g_set_opacity, g_tzf.p[g_tz_prof].opacity);
+        tz_apply_locked(); settings_save(); LOG("[touch] profile %s", g_tz_pname);
+    }
+}
+static void ev_action(int kind, int idx) {   // a button of the layout: another template (a whole layout), or the next look (colour and opacity) of an appearance preset
+    if (kind == OVE_Q_TEMPLATE && idx >= 0 && idx < g_ev_lib->nt && idx != g_ev_ti) {
+        g_ev_ti = idx; snprintf(g_ev_tid, sizeof g_ev_tid, "%s", g_ev_lib->t[idx].id); ove_reset_appearance(&g_ev); tz_dirty_cfg();
+        settings_save(); LOG("[touch] layout %s", g_ev_lib->t[idx].name);
+    } else if (kind == OVE_Q_APPEARANCE) { ove_cycle_appearance(&g_ev, idx); atomic_fetch_add(&g_cust_ver, 1); dm_overlay_redraw(); }
+}
+static int g_tz_logged;
+// Whatever the zones did since the last call, to the game and to the pad: the actions, a haptic tick, and on a tick the merged state
+static void tz_after(void) {
+    if (ev_on()) { int idx; for (int k; (k = ove_next_action(&g_ev, &idx)); ) ev_action(k, idx); }
+    else for (int a; (a = ovt_next_action(&g_tz)); ) tz_action(a);
+    if (rt_haptic()) dm_haptics_android_tap();
+}
+static void tz_tick(void) {
+    pthread_mutex_lock(&g_tz_mu);
+    if (!tz_on() || atomic_load(&g_menu) || atomic_load(&g_tx_on) || atomic_load(&g_edit) || atomic_exchange(&g_tz_cancel, 0)) {   // the menu has the fingers: nothing of the zones stays on
+        if (rt_active()) tz_cancel();
+        atomic_store(&g_tz_wants, 0); pthread_mutex_unlock(&g_tz_mu); return;
+    }
+    rt_tick(mono_ns() / 1000000);
+    uint64_t btn = g_tz_leg_btn; int32_t l[4] = {g_tz_leg[0], g_tz_leg[1], g_tz_leg[2], g_tz_leg[3]}; float kn[2][2], at[2][2]; int held[2] = {g_tz_leg_held[0], g_tz_leg_held[1]};
+    memcpy(kn, g_tz_leg_kn, sizeof kn); memcpy(at, g_tz_leg_at, sizeof at);
+    tz_merge(&btn, &l[0], &l[1], &l[2], &l[3], kn, at, held, (float)g_tz_w, (float)g_tz_h);
+    tz_after();
+    touch_publish(btn, l[0], l[1], l[2], l[3], kn, at, held, 0);
+    tz_commit();
+    pthread_mutex_unlock(&g_tz_mu);
+    if (getenv("DM_TOUCH_LOG") && !(g_tz_logged++ % 60)) LOG("[touch] buttons %#llx left %d,%d right %d,%d", (unsigned long long)btn, l[0], l[1], l[2], l[3]);
+}
+static void *tz_thread(void *a) {
+    (void)a;
+    for (;;) {
+        pthread_mutex_lock(&g_tk_mu); while (!atomic_load(&g_tz_wants)) pthread_cond_wait(&g_tk_cv, &g_tk_mu); pthread_mutex_unlock(&g_tk_mu);
+        usleep(OVT_TICK_US); tz_tick();
+    }
+    return NULL;
+}
+static void tz_kick(void) {   // the zones want ticks: wake the tick thread (made when first needed)
+    static int started;
+    if (!started) { pthread_t t; if (pthread_create(&t, NULL, tz_thread, NULL)) { LOG("[RED] [touch] cannot start the tick thread: no camera swipe or turbo"); return; } pthread_detach(t); started = 1; }
+    pthread_mutex_lock(&g_tk_mu); pthread_cond_signal(&g_tk_cv); pthread_mutex_unlock(&g_tk_mu);
+}
+// The profile's rows into the tables the drawing and the touch handler read (call with the zones idle or g_tz_mu held; the drawing is told to rasterize again)
+static void tz_apply_locked(void) {
+    for (int i = 0; i < OV_N; i++) { for (int k = 0; k < 4; k++) atomic_store(&g_tz_cust[i][k], 0); g_tz_rm[i].btn = 0; g_tz_rm[i].hz = 0; }
+    if (g_tz_loaded && atomic_load(&g_set_touch) && g_tz_prof >= 0 && g_tz_prof < g_tzf.n) {
+        const ovt_profile *pr = &g_tzf.p[g_tz_prof];
+        for (int j = 0; j < pr->nm; j++) {
+            int i = ctl_named(pr->m[j].ctl); if (i < 0) continue;
+            if (pr->m[j].hide) atomic_store(&g_tz_cust[i][3], 1);
+            if (pr->m[j].has_pos) { atomic_store(&g_tz_cust[i][0], 1 + (int)lroundf(pr->m[j].x * 10000)); atomic_store(&g_tz_cust[i][1], 1 + (int)lroundf(pr->m[j].y * 10000)); }
+            if (pr->m[j].scale > 0) atomic_store(&g_tz_cust[i][2], (int)lroundf(pr->m[j].scale * 1000));
+        }
+        for (int j = 0; j < pr->nr; j++) { int i = ctl_named(pr->r[j].ctl); if (i >= 0 && OV_LAYOUTS[0][i].kind == OV_BUTTON) { g_tz_rm[i].btn = pr->r[j].btn; g_tz_rm[i].hz = pr->r[j].turbo_hz; } }
+    }
+    if (ev_on()) for (int i = 0; i < OV_N; i++) if (OV_LAYOUTS[0][i].kind != OV_MENU) atomic_store(&g_tz_cust[i][3], 1);   // an Eden layout draws every control itself: the classic ones are hidden, the menu button stays
+    int n = 0;   // the zones to draw
+    if (!ev_on() && g_tz_loaded && atomic_load(&g_set_touch) && g_tz_prof >= 0 && g_tz_prof < g_tzf.n) {
+        float rc[4]; const char *lab;
+        for (int i = 0; n < OVT_MAX_ZONES && ovt_shown(&g_tzf.p[g_tz_prof], i, rc, &lab); i++, n++) {
+            for (int k = 0; k < 4; k++) atomic_store(&g_tz_show[n][k], (int)lroundf(rc[k] * 10000)); memcpy(g_tz_label[n], lab, sizeof g_tz_label[n]);
+        }
+    }
+    atomic_store(&g_tz_nshow, n);
+    tz_cancel(); g_tz_dirty = 1; atomic_store(&g_tz_wants, 0); atomic_fetch_add(&g_cust_ver, 1); dm_overlay_redraw();
+}
+// The Eden layout's controls to draw, with what the fingers do to them now (ov_items.h): the presenter asks for them in each frame (W, H: its window)
+int dm_overlay_items(dm_ov_items *out, float W, float H) {
+    out->n = 0; if (!ev_on()) return 0;
+    pthread_mutex_lock(&g_tz_mu);
+    if (g_tz_dirty || g_tz_w <= 0) tz_configure(W, H);
+    ove_items(&g_ev, out);
+    pthread_mutex_unlock(&g_tz_mu); return out->n;
+}
+int dm_overlay_zone(int i, float rect[4], char label[8]) {
+    if (i < 0 || i >= atomic_load(&g_tz_nshow)) return 0;
+    for (int k = 0; k < 4; k++) rect[k] = atomic_load(&g_tz_show[i][k]) / 10000.0f;
+    memcpy(label, g_tz_label[i], 8); label[7] = 0; return 1;
+}
+static void tz_load(void) {   // touch.tsv in the data pack, else the built-in mobile profile; the player's profile choice from settings.txt
+    char p[600], err[128] = "", *text = NULL; snprintf(p, sizeof p, "%s/touch.tsv", g_root);
+    FILE *f = fopen(p, "rb");
+    if (f) {
+        fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+        if (n > 0 && n < 64 * 1024 && (text = malloc((size_t)n + 1)) && fread(text, 1, (size_t)n, f) == (size_t)n) text[n] = 0; else { free(text); text = NULL; LOG("[RED] [touch] touch.tsv is unreadable or over 64 KB: the built-in mobile profile is used"); }
+        fclose(f);
+    }
+    int bad = ovt_parse(text ? text : OVT_MOBILE, &g_tzf, err, sizeof err);
+    if (bad) LOG("[RED] [touch] touch.tsv: %d row%s skipped, the first: %s", bad, bad == 1 ? "" : "s", err);
+    if (text && g_tzf.n == 0) { LOG("[RED] [touch] touch.tsv has no profile: the built-in mobile profile is used"); ovt_parse(OVT_MOBILE, &g_tzf, err, sizeof err); }
+    free(text);
+    g_tz_prof = 0; for (int i = 0; i < g_tzf.n; i++) if (!strcmp(g_tzf.p[i].name, g_tz_pname)) g_tz_prof = i;
+    g_tz_loaded = g_tzf.n > 0;
+    // touch_layout.json: a layout of the Eden touch app (a bundle it exports); with one that reads, it is what Touch mode runs
+    ove_lib *lib = NULL; snprintf(p, sizeof p, "%s/touch_layout.json", g_root); f = fopen(p, "rb");
+    if (f) {
+        fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET); char *js = NULL;
+        if (n > 0 && n < 2 * 1024 * 1024 && (js = malloc((size_t)n + 1)) && fread(js, 1, (size_t)n, f) == (size_t)n) js[n] = 0; else { free(js); js = NULL; LOG("[RED] [touch] touch_layout.json is unreadable or over 2 MB"); }
+        fclose(f);
+        if (js) { lib = ove_load(js, err, sizeof err); if (!lib) LOG("[RED] [touch] touch_layout.json: %s", err); free(js); }
+    }
+    pthread_mutex_lock(&g_tz_mu);
+    ove_cancel_all(&g_ev); ove_free(g_ev_lib); g_ev_lib = lib; g_ev_ti = 0; memset(&g_ev, 0, sizeof g_ev);
+    if (lib) {
+        const char *want = g_ev_tid[0] ? g_ev_tid : lib->default_id; int ti = ove_find_tpl(lib, want); g_ev_ti = ti >= 0 ? ti : 0;
+        snprintf(g_ev_tid, sizeof g_ev_tid, "%s", lib->t[g_ev_ti].id); g_tz_loaded = 1;
+        LOG("[touch] touch_layout.json: %d layout%s, in use: %s; %d control%s, %d left out%s%s", lib->nt, lib->nt == 1 ? "" : "s", lib->t[g_ev_ti].name, lib->t[g_ev_ti].nc, lib->t[g_ev_ti].nc == 1 ? "" : "s", lib->removed, lib->removed ? ", the first: " : "", lib->removed ? lib->why[0] : "");
+        for (int i = 1; i < lib->removed && i < 5; i++) LOG("[touch]   left out: %s", lib->why[i]);
+    }
+    pthread_mutex_unlock(&g_tz_mu);
+    if (g_tz_loaded) { LOG("[touch] %d profile%s, in use: %s, touch mode %s", g_tzf.n, g_tzf.n == 1 ? "" : "s", g_tzf.p[g_tz_prof].name, atomic_load(&g_set_touch) ? "on" : "off"); tz_apply_locked(); }
+}
+static void tz_apply(void) { pthread_mutex_lock(&g_tz_mu); tz_apply_locked(); pthread_mutex_unlock(&g_tz_mu); }   // (the menu's thread: the touch handler holds the lock while it works)
 // Stick area half screen (issue #589): a touch that went down on no control is the stick of its half of the window, while the gamepad shows (not with it
 // hidden or a touch-only game's DM_TOUCH start: those touches stay the game's), the player has not hidden that stick, and no other finger holds it (a second
 // finger on the same half stays the game's touch screen). With the gamepad in the band under the picture (ov_band), the picture keeps its touches
 static int zone_stick(int id, float x, float y, float W, float H) {
-    if (!atomic_load(&g_set_zone) || dm_overlay_visible() != 1 || atomic_load(&g_edit)) return -1;
+    if (!atomic_load(&g_set_zone) || tz_on() || dm_overlay_visible() != 1 || atomic_load(&g_edit)) return -1;   // (touch mode has its own zones)
     float y0, bh; if (ov_band(W, H, &y0, &bh) && y < y0) return -1;
     int kind = x < W / 2 ? OV_STICK_L : OV_STICK_R;
     for (int i = 0; i < OV_N; i++) {
@@ -1350,12 +1560,17 @@ static void touch_event(const struct dm_front_input *in) {
     if (atomic_load(&g_menu)) { if (atomic_load(&g_edit)) ed_touch(in, W, H); else if (atomic_load(&g_sp_on)) sp_touch(in, W, H); else menu_touch(in, W, H); return; }
     int act = in->action, ai = in->action_pointer;
     int pc = in->pointers;
+    pthread_mutex_lock(&g_tz_mu);
+    if (atomic_exchange(&g_tz_cancel, 0)) tz_cancel();
+    int zon = tz_on(); int64_t nowms = mono_ns() / 1000000; uint64_t held_rm = 0;
+    if (zon) tz_configure(W, H);
     if (act == AMOTION_EVENT_ACTION_DOWN || act == AMOTION_EVENT_ACTION_POINTER_DOWN) {
         int i = act == AMOTION_EVENT_ACTION_DOWN ? 0 : ai, id = in->p[i].id & 31;
         // the first finger down: no other is, so every pointer's control is stale (a lift the text entry took, tx_touch), which zone_stick would read as a held stick
-        if (act == AMOTION_EVENT_ACTION_DOWN) for (int k = 0; k < 32; k++) g_ptr_ctl[k] = 0;
+        if (act == AMOTION_EVENT_ACTION_DOWN) { for (int k = 0; k < 32; k++) { g_ptr_ctl[k] = 0; if (g_ptr_zone[k]) { rt_cancel(k); g_ptr_zone[k] = 0; } } }
         int c = ctl_at(in->p[i].x, in->p[i].y, W, H);
         if (c < 0) c = zone_stick(id, in->p[i].x, in->p[i].y, W, H);
+        g_ptr_zone[id] = c < 0 && zon && dm_overlay_visible() == 1 && !atomic_load(&g_edit) && rt_down(id, in->p[i].x, in->p[i].y, nowms);   // a touch zone takes a finger no control took
         g_ptr_ctl[id] = c + 1;
         g_ptr_origin[id][0] = in->p[i].x; g_ptr_origin[id][1] = in->p[i].y;
         if (c >= 0 && OV_CTLS[c].kind == OV_MENU) { atomic_store(&g_menu_t, mono_ns()); dm_haptics_android_tap(); menu_grab(id, &OV_CTLS[c], in->p[i].x, in->p[i].y, W, H); }
@@ -1369,6 +1584,11 @@ static void touch_event(const struct dm_front_input *in) {
         int lifted = act == AMOTION_EVENT_ACTION_UP || act == AMOTION_EVENT_ACTION_CANCEL || (act == AMOTION_EVENT_ACTION_POINTER_UP && i == ai);
         float x = in->p[i].x, y = in->p[i].y;
         int c = g_ptr_ctl[id] - 1;
+        if (g_ptr_zone[id]) {   // a touch zone's finger: the zone's runtime follows it, the game's touch screen never sees it
+            if (lifted) { if (act == AMOTION_EVENT_ACTION_CANCEL) rt_cancel(id); else rt_up(id, x, y, nowms); g_ptr_zone[id] = 0; g_ptr_ctl[id] = 0; }
+            else rt_move(id, x, y, nowms);
+            continue;
+        }
         if (lifted) {
             if (c >= 0 && OV_CTLS[c].kind == OV_MENU) {   // a tap opens the menu; a drag leaves the button where it is
                 atomic_store(&g_menu_t, 0);
@@ -1383,7 +1603,7 @@ static void touch_event(const struct dm_front_input *in) {
         if (k->kind == OV_MENU) { if (id == g_drag.id) menu_drag(k, x, y, W, H); continue; }
         float b[4]; ov_box(k, W, H, b);
         float dx = (x - b[0]) / b[2], dy = (y - b[1]) / b[2], m = sqrtf(dx * dx + dy * dy);   // in the control's half widths (a stick's or the d-pad's radius)
-        if (k->kind == OV_BUTTON) btn |= ov_button_bits(OV_CTLS, k, x, y, W, H);
+        if (k->kind == OV_BUTTON) { if (zon && g_tz_rm[c].btn) { held_rm |= 1ull << c; ovt_hold(&g_tz, c, g_tz_rm[c].btn, g_tz_rm[c].hz, nowms); } else btn |= ov_button_bits(OV_CTLS, k, x, y, W, H); }   // (a remapped button: the profile's buttons and turbo)
         else if (k->kind == OV_DPAD) {
             if (m > 0.25f) { float a = atan2f(dy, dx); int s = (int)lroundf(a / (3.14159265f / 4)) & 7;   // 8 directions, 0 = right, clockwise (y grows downward)
                 static const uint64_t dir[8] = {DM_BTN_RIGHT, DM_BTN_RIGHT | DM_BTN_DOWN, DM_BTN_DOWN, DM_BTN_DOWN | DM_BTN_LEFT, DM_BTN_LEFT, DM_BTN_LEFT | DM_BTN_UP, DM_BTN_UP, DM_BTN_UP | DM_BTN_RIGHT};
@@ -1398,15 +1618,15 @@ static void touch_event(const struct dm_front_input *in) {
             if (k->kind == OV_STICK_L) { lx = sx; ly = sy; } else { rx = sx; ry = sy; }
         }
     }
-    uint64_t previous = atomic_exchange(&g_touch_btn, btn);
-    uint64_t down = btn & ~previous, up = previous & ~btn; int64_t now = mono_ns();
-    for (int b = 0; b < 16; b++) { if (down >> b & 1) atomic_store(&g_press_t[b], now); else if (up >> b & 1) atomic_store(&g_press_t[b], 0); }
-    if (down) dm_haptics_android_tap();   // a tick for each button (or d-pad direction) the finger reaches
-    for (int s = 0; s < 2; s++) for (int a = 0; a < 2; a++) atomic_store(&g_knob[s][a], (int)(kn[s][a] * 10000));
-    for (int s = 0; s < 2; s++) for (int a = 0; a < 2; a++) atomic_store(&g_stick_at[s][a], at[s][0] < 0 ? 0 : 1 + (int)lroundf(at[s][a] * 10000));
-    for (int s = 0; s < 2; s++) if (!held[s]) atomic_store(&g_stick_t[s], 0); else if (!atomic_load(&g_stick_t[s])) atomic_store(&g_stick_t[s], now);
-    dm_input_set(btn, lx, ly, rx, ry);
+    uint64_t leg = btn;   // what the circles and buttons sent (the haptic ticks are theirs: the zones tick for themselves)
+    if (zon) {
+        for (uint64_t gone = g_tz_held & ~held_rm; gone; gone &= gone - 1) ovt_unhold(&g_tz, __builtin_ctzll(gone));
+        g_tz_held = held_rm; tz_after(); tz_merge(&btn, &lx, &ly, &rx, &ry, kn, at, held, W, H);
+    }
+    touch_publish(btn, lx, ly, rx, ry, kn, at, held, leg);
     dm_touch_set(t, n);
+    if (zon) tz_commit();
+    pthread_mutex_unlock(&g_tz_mu);
     if (open) menu_open(-1);
 }
 static void pad_mark_used(int32_t device, int p) {   // p: the player its input goes to (pad_player)
