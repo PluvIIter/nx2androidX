@@ -61,7 +61,8 @@ for a full stick), `smooth` and `turn` (ms) per game. `scale=dp` measures the mo
 Every finger, held remapped button and timed pulse is a *source* holding buttons and/or a stick vector. The game sees the union of the sources' buttons and, per stick, the vector of the
 newest source that claimed it. So two fingers on one stick do not fight, a finger lifting never releases a button another source holds, and a turbo or a pulse has a place to live.
 Turbo is never faster than the ticks that drive it. The menu, the text entry and the layout editor end every zone finger; an app that was away for more than 256 ms does not make
-the camera jump.
+the camera jump. Whenever the zones let go for a reason other than the finger lifting (the menu opens, the app goes to the background, the window loses the input focus), the fingers that
+were down stay ignored, neither a zone's nor the game's touch, until a new first finger comes down; that finger and the ones after it are heard as usual.
 
 ## Layouts of the Eden touch app (touch_layout.json)
 
@@ -98,6 +99,8 @@ Where it differs from the fork, on purpose:
 * a button that switches to a template that is not in the file stays on the screen and does nothing (an export carries one template);
 * Home and Capture are accepted and send nothing (the pad has no bit for them);
 * `gameTemplates` (a template per title id) is not read: the file in a game's folder is that game's, `defaultTemplateId` (or the first template) is the one that starts;
+* a double tap on a stick gives the same haptic tick as any other press (the fork gives it a stronger one);
+* the layout is placed in the whole window: the display cutout and the system bars are not subtracted, so a control placed under one stays there;
 * touch times are taken when the app handles the event, not from the event's own time stamp;
 * a held control lights up white where the fork recolours it; nothing is drawn for the fork's editor or its test overlay.
 
